@@ -6,6 +6,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/Templates-22-blue?style=flat-square" alt="22 templates">
   <img src="https://img.shields.io/badge/Cases-546-8b5cf6?style=flat-square" alt="546 cases">
+  <img src="https://img.shields.io/github/languages/top/python?style=flat-square" alt="language: Python">
   <img src="https://img.shields.io/badge/Python-3.9%2B-success?style=flat-square" alt="Python 3.9+">
   <img src="https://img.shields.io/badge/Dependencies-0-py3-green?style=flat-square" alt="zero Python deps">
   <img src="https://img.shields.io/badge/Repo-AGPL%20style%20MIT-orange?style=flat-square" alt="license">

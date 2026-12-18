@@ -1,0 +1,2 @@
+make a poster
+vertical 16:9 landscape aspect ratio

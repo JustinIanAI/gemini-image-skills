@@ -1,0 +1,30 @@
+{
+  "name": "gemini-image-skills",
+  "owner": {
+    "name": "JustinIanAI"
+  },
+  "metadata": {
+    "description": "Template-driven Gemini image generation skills: intent routing, layered aspect control, two engines (agx web MCP / agy CLI).",
+    "version": "1.0.0"
+  },
+  "plugins": [
+    {
+      "name": "agx-gemini-image",
+      "description": "Generate images via Gemini web (agx MCP) using 22 industrial prompt templates with intent routing and layered aspect ratio control.",
+      "source": "./",
+      "strict": false,
+      "skills": [
+        "./skills/agx-gemini-image"
+      ]
+    },
+    {
+      "name": "imagine-agy",
+      "description": "Generate images locally via the Antigravity CLI (agy) using the same 22 industrial prompt templates.",
+      "source": "./",
+      "strict": false,
+      "skills": [
+        "./skills/imagine-agy"
+      ]
+    }
+  ]
+}

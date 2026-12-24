@@ -1318,137 +1318,6 @@ def cmd_download(args: argparse.Namespace) -> int:
 
 
 # ---------------------------------------------------------------------------
-# Legacy (deprecated, unstable) agent-browser download path — fallback only
-# ---------------------------------------------------------------------------
-
-def _download_via_agent_browser_legacy(
-    conversation_id: str,
-    target: pathlib.Path,
-    cookie_str: str,
-    download_only: bool = False,
-) -> tuple[bool, str]:
-    """DEPRECATED / unstable fallback: agent-browser lightbox > Download.
-
-    2026-12-17 起仅作为 cdp-proxy blob-canvas 失败后的兜底：headless/注入 Cookie
-    的浏览器经常不渲染生成图（naturalWidth=0），Download 菜单也常不产生下载事件。
-    """
-    ab = shutil.which("agent-browser") or "/opt/homebrew/bin/agent-browser"
-    if not pathlib.Path(ab).exists():
-        return False, "agent-browser not found (已弃用 fallback 也不可用)"
-
-    pairs = []
-    for pair in cookie_str.split(";"):
-        if "=" not in pair:
-            continue
-        name, value = pair.split("=", 1)
-        name, value = name.strip(), value.strip()
-        if not name or not value:
-            continue
-        pairs.append((name, value))
-
-    import tempfile
-    with tempfile.NamedTemporaryFile(mode="w", suffix=".sh", delete=False, dir="/tmp") as f:
-        for name, value in pairs:
-            secure = "true" if name.startswith("__Secure-") or name.startswith("__Host-") else "false"
-            f.write(f'agent-browser cookies set {name} "{value}" --url https://gemini.google.com --secure {secure}\n')
-        tmp = f.name
-    os.chmod(tmp, 0o600)
-    subprocess.run(["bash", tmp], capture_output=True, timeout=120)
-    os.unlink(tmp)
-
-    downloads = pathlib.Path.home() / "Downloads"
-    baseline = set()
-    try:
-        baseline = {p.name for p in downloads.glob("watermarked_img_*")}
-    except Exception:
-        pass
-
-    conv_id = _norm_conv_id(conversation_id)
-    conv_url = f"https://gemini.google.com/app/{conv_id}"
-    subprocess.run([ab, "open", conv_url], capture_output=True, timeout=30)
-    time.sleep(10)
-
-    for _ in range(3):
-        subprocess.run([ab, "scroll", "down", "3000"], capture_output=True, timeout=10)
-        time.sleep(2)
-
-    img_clicked = False
-    for sel in ["img.image", "[class*='image animate'] img", "img[class*='image']"]:
-        try:
-            r = subprocess.run([ab, "click", sel], capture_output=True, text=True, timeout=15)
-            if r.returncode == 0:
-                img_clicked = True
-                break
-        except subprocess.TimeoutExpired:
-            continue
-    if not img_clicked:
-        snap = subprocess.run([ab, "snapshot"], capture_output=True, text=True, timeout=15).stdout
-        for m in re.finditer(r'button \[ref=(e\d+)\]:\s*\n\s*- img', snap):
-            subprocess.run([ab, "click", m.group(1)], capture_output=True, timeout=10)
-            img_clicked = True
-            break
-    time.sleep(3)
-    if not img_clicked:
-        return False, "generated image button not found (img lazy-loaded and no button matched)"
-
-    snap = subprocess.run([ab, "snapshot"], capture_output=True, text=True, timeout=15).stdout
-    more_ref = dl_ref = None
-    for line in snap.splitlines():
-        if "More options" in line and "ref=" in line and not more_ref:
-            m = re.search(r"ref=(e\d+)", line)
-            if m:
-                more_ref = m.group(1)
-        if 'menuitem "Download"' in line and "ref=" in line and not dl_ref:
-            m = re.search(r"ref=(e\d+)", line)
-            if m:
-                dl_ref = m.group(1)
-    if not more_ref:
-        return False, "More options button not found in lightbox"
-    if not dl_ref:
-        return False, "Download menuitem not found"
-
-    subprocess.run([ab, "click", more_ref], capture_output=True, timeout=10)
-    time.sleep(2)
-
-    snap2 = subprocess.run([ab, "snapshot"], capture_output=True, text=True, timeout=15).stdout
-    dl_ref2 = None
-    for line in snap2.splitlines():
-        if 'menuitem "Download"' in line and "ref=" in line:
-            m = re.search(r"ref=(e\d+)", line)
-            if m:
-                dl_ref2 = m.group(1)
-    if dl_ref2:
-        dl_ref = dl_ref2
-    subprocess.run([ab, "click", dl_ref], capture_output=True, timeout=10)
-    time.sleep(8)
-
-    candidates = []
-    try:
-        for p in downloads.glob("watermarked_img_*"):
-            if p.name in baseline:
-                continue
-            try:
-                candidates.append((p.stat().st_mtime, p))
-            except OSError:
-                pass
-    except Exception:
-        pass
-    if not candidates:
-        try:
-            candidates = sorted(
-                ((p.stat().st_mtime, p) for p in downloads.glob("watermarked_img_*")),
-                key=lambda x: x[0], reverse=True,
-            )
-        except Exception:
-            pass
-    if not candidates:
-        return False, "no watermarked_img file in ~/Downloads/ (legacy agent-browser fallback failed)"
-    latest = max(candidates, key=lambda x: x[0])[1]
-    target.write_bytes(latest.read_bytes())
-    return True, f"agent-browser (deprecated fallback): lightbox > More options > Download ({latest.name})"
-
-
-# ---------------------------------------------------------------------------
 # agx image generation
 # ---------------------------------------------------------------------------
 
@@ -1543,7 +1412,7 @@ def cmd_generate(args: argparse.Namespace) -> int:
     conversation_id = _find_conversation_id(captured)
     model_actual = summary.get("modelAttributionName") or summary.get("meta", {}).get("model_display") or args.model
 
-    # Download: primary = cdp-proxy blob URL + canvas; fallback = deprecated agent-browser.
+    # Download: cdp-proxy blob URL + canvas.
     download_ok = False
     download_method = "not-attempted"
     download_errors: list[str] = []
@@ -1558,18 +1427,10 @@ def cmd_generate(args: argparse.Namespace) -> int:
         else:
             download_errors.append(f"cdp-proxy: {method_or_err}")
             print(
-                f"[agx] cdp-proxy 下载失败: {method_or_err}\n[agx] 回退已弃用且不稳定的 agent-browser 路径…",
+                f"[agx] cdp-proxy 下载失败: {method_or_err}\n"
+                f"[agx] 可稍后使用 `download --conversation {conversation_id}` 重试下载。",
                 file=sys.stderr,
             )
-            if cookie:
-                ok_ab, method_ab = _download_via_agent_browser_legacy(conversation_id, target, cookie)
-                if ok_ab:
-                    download_ok = True
-                    download_method = method_ab
-                else:
-                    download_errors.append(f"agent-browser(legacy): {method_ab}")
-            else:
-                download_errors.append("agent-browser(legacy): 无 cookie 可用")
     elif serving_url:
         download_errors.append("未从 agx 响应提取到 conversationId，无法走 cdp-proxy 下载路径")
         print("[agx] 未提取到 conversationId，无法自动下载", file=sys.stderr)

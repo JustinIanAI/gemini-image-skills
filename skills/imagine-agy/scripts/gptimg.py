@@ -17,7 +17,7 @@ import shutil
 import subprocess
 import sys
 import time
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 SKILL_DIR = Path(__file__).resolve().parents[1]
@@ -238,6 +238,57 @@ def _image_info(path: Path) -> dict[str, Any]:
     return {"format": fmt, "width": dims[0] if dims else None, "height": dims[1] if dims else None, "bytes": path.stat().st_size if path.is_file() else 0}
 
 
+def resolve_safe_output_path(
+    out_dir: Path,
+    raw_name: str,
+    default_ext: str,
+) -> Path:
+    """Validate an output filename and resolve it strictly inside out_dir."""
+    if not isinstance(raw_name, str) or "\x00" in raw_name:
+        raise ValueError(f"Invalid output filename {raw_name!r}: null bytes are not allowed")
+    name = raw_name.strip()
+    if not name or name in (".", ".."):
+        raise ValueError(f"Invalid output filename {raw_name!r}: filename must be a single non-empty basename")
+    if "/" in name or "\\" in name:
+        raise ValueError(f"Invalid output filename {raw_name!r}: path separators are not allowed")
+    if PureWindowsPath(name).drive:
+        raise ValueError(f"Invalid output filename {raw_name!r}: drive prefixes are not allowed")
+
+    candidate = Path(name)
+    if (
+        candidate.is_absolute()
+        or PurePosixPath(name).is_absolute()
+        or PureWindowsPath(name).is_absolute()
+        or candidate.name != name
+        or len(candidate.parts) != 1
+    ):
+        raise ValueError(f"Invalid output filename {raw_name!r}: must be a single filename without directory components")
+
+    if default_ext:
+        ext = default_ext if default_ext.startswith(".") else f".{default_ext}"
+        if not candidate.suffix:
+            name = f"{name}{ext}"
+
+    resolved_out = out_dir.expanduser().resolve()
+    target = (resolved_out / name).resolve()
+    if not target.is_relative_to(resolved_out) or target.parent != resolved_out:
+        raise ValueError(
+            f"Invalid output filename {raw_name!r}: resolved path {target} escapes output directory {resolved_out}"
+        )
+    return target
+
+
+def resolve_safe_sidecar_path(out_dir: Path, target: Path) -> Path:
+    """Resolve the .meta.json sidecar path and verify it stays strictly inside out_dir."""
+    resolved_out = out_dir.expanduser().resolve()
+    sidecar = target.with_suffix(target.suffix + ".meta.json").resolve()
+    if not sidecar.is_relative_to(resolved_out) or sidecar.parent != resolved_out:
+        raise ValueError(
+            f"Invalid sidecar path {sidecar}: escapes output directory {resolved_out}"
+        )
+    return sidecar
+
+
 def cmd_generate(args: argparse.Namespace) -> int:
     repo = repo_root(args)
     lib, _ = load_library(repo)
@@ -267,11 +318,13 @@ def cmd_generate(args: argparse.Namespace) -> int:
         sys.exit("prompt 为空")
 
     out_dir = Path(args.out).expanduser().resolve()
+    raw_name = args.name if args.name is not None else f"{args.template}.jpg"
+    try:
+        target = resolve_safe_output_path(out_dir, raw_name, ".jpg")
+        resolve_safe_sidecar_path(out_dir, target)
+    except ValueError as e:
+        sys.exit(str(e))
     out_dir.mkdir(parents=True, exist_ok=True)
-    name = args.name or f"{args.template}.jpg"
-    if not Path(name).suffix:
-        name += ".jpg"
-    target = (out_dir / name).resolve()
 
     agy = shutil.which("agy") or str(Path.home() / ".local" / "bin" / "agy")
     if not Path(agy).exists():
@@ -318,7 +371,7 @@ def cmd_generate(args: argparse.Namespace) -> int:
     }
     if target.is_file():
         meta["sha256"] = hashlib.sha256(target.read_bytes()).hexdigest()
-    sidecar = target.with_suffix(target.suffix + ".meta.json")
+    sidecar = resolve_safe_sidecar_path(out_dir, target)
     sidecar.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
     print(json.dumps(meta, ensure_ascii=False, indent=2))
     return 0 if ok else 1

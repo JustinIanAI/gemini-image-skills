@@ -48,7 +48,7 @@ class ResolveSafeOutputPathTests(unittest.TestCase):
                 with self.subTest(module=mod_name):
                     target = mod.resolve_safe_output_path(out_dir, "poster.png", ".png")
                     self.assertEqual(target, (out_dir / "poster.png").resolve())
-                    sidecar = mod.resolve_safe_sidecar_path(out_dir, target)
+                    sidecar = mod.ensure_safe_sidecar_path(out_dir, target)
                     self.assertEqual(sidecar, (out_dir / "poster.png.meta.json").resolve())
 
     def test_valid_filenames_missing_suffix_appends_default(self) -> None:
@@ -101,7 +101,7 @@ class ResolveSafeOutputPathTests(unittest.TestCase):
                     target = mod.resolve_safe_output_path(link_out, "banner", ".jpg")
                     self.assertEqual(target, (real_out / "banner.jpg").resolve())
                     self.assertTrue(target.is_relative_to(real_out.resolve()))
-                    sidecar = mod.resolve_safe_sidecar_path(link_out, target)
+                    sidecar = mod.ensure_safe_sidecar_path(link_out, target)
                     self.assertEqual(sidecar, (real_out / "banner.jpg.meta.json").resolve())
 
     def test_rejects_symlink_target_escaping_output_dir(self) -> None:
@@ -127,7 +127,7 @@ class ResolveSafeOutputPathTests(unittest.TestCase):
                 with self.subTest(module=mod_name):
                     target = mod.resolve_safe_output_path(out_dir, "safe.png", ".png")
                     with self.assertRaises(ValueError):
-                        mod.resolve_safe_sidecar_path(out_dir, target)
+                        mod.ensure_safe_sidecar_path(out_dir, target)
 
 
 class CliRejectionTests(unittest.TestCase):
@@ -152,7 +152,13 @@ class CliRejectionTests(unittest.TestCase):
                 with tempfile.TemporaryDirectory() as tmp:
                     run_dir = Path(tmp)
                     out_dir = run_dir / "allowed_out"
-                    for bad in ("../escaped_agx.png", "/tmp/escaped_agx.png", "sub/dir.png", "", ".."):
+                    for bad in (
+                        "../escaped_agx.png",
+                        "/tmp/escaped_agx.png",
+                        "sub/dir.png",
+                        "",
+                        "..",
+                    ):
                         with self.subTest(bad=bad):
                             proc = subprocess.run(
                                 [
@@ -175,7 +181,7 @@ class CliRejectionTests(unittest.TestCase):
                                 check=False,
                             )
                             self.assertNotEqual(proc.returncode, 0)
-                            self.assertIn("Invalid output filename", proc.stderr)
+                            self.assertIn("无效输出文件名", proc.stderr)
                     self.assertEqual(requests_seen, [])
                     self.assertFalse(out_dir.exists())
                     self.assertEqual(list(run_dir.iterdir()), [])
@@ -209,7 +215,7 @@ class CliRejectionTests(unittest.TestCase):
                         check=False,
                     )
                     self.assertNotEqual(proc.returncode, 0)
-                    self.assertIn("Invalid output filename", proc.stderr)
+                    self.assertIn("无效输出文件名", proc.stderr)
             self.assertFalse(out_dir.exists())
             self.assertEqual(list(run_dir.iterdir()), [])
 
@@ -254,7 +260,7 @@ class CliRejectionTests(unittest.TestCase):
                         check=False,
                     )
                     self.assertNotEqual(proc.returncode, 0)
-                    self.assertIn("Invalid output filename", proc.stderr)
+                    self.assertIn("无效输出文件名", proc.stderr)
             self.assertFalse(marker.exists())
             self.assertFalse(out_dir.exists())
 

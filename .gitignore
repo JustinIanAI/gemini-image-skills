@@ -2,6 +2,8 @@
 __pycache__/
 *.py[cod]
 *.egg-info/
+.ruff_cache/
+.mypy_cache/
 
 # 生成产物（保留目录结构与 _prompts/ 示例）
 outputs/*

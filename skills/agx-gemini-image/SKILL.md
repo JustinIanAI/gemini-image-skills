@@ -7,7 +7,7 @@ description: 用内置模板库（22 个提示词模板）组织生图 prompt，
 
 - 唯一的 prompt 模板来源：仓库内置 `data/`（`data/style-library.json` 22 个模板、`data/cases.json` 546 个案例 prompt、`docs/templates.md` 模板原文，只读；原样整合自 awesome-gpt-image-2，见根目录 ATTRIBUTION.md）。
 - 唯一的执行引擎：本地 agx（Gemini 网页版 MCP，`~/.local/bin/agx`）。
-- 推荐的自动下载主路径：本机 Chrome 会话 → cdp-proxy（`http://localhost:3456`）→ `<img>` 的 `blob:` URL → 新 tab canvas `toDataURL('image/png')` → Python 落盘（旧 agent-browser 路径仅作已弃用/不稳定的 fallback 保留）。
+- 唯一的自动下载路径：本机 Chrome 会话 → cdp-proxy（`http://localhost:3456`）→ `<img>` 的 `blob:` URL → 新 tab canvas `toDataURL('image/png')` → Python 落盘。
 
 所有命令均在仓库根目录下运行，脚本为 `skills/agx-gemini-image/scripts/agximg.py`。
 
@@ -118,7 +118,7 @@ python3 skills/agx-gemini-image/scripts/agximg.py generate \
 - `--transport`：`http`（BG3 executeSubscription）或 `webchannel`（executeGraphqlStream）。
 - `--feature-mode`：`remy`（标准沙盒，默认）/ `janus` / `vesper` / `chat`。
 - 输出落在 `outputs/<name>`，并写出 `<name>.meta.json`（`template_id`、subtemplate、最终 prompt、aspect、serving_url、model、elapsed、download_method、download_ok、download_errors、image 尺寸/字节/sha256）。
-- 脚本自动下载：agx 生图 → 提取 conversationId → **优先 `cdp-proxy + blob URL canvas`**（`_download_via_cdp`）写文件；失败才回退「已弃用且不稳定」的 agent-browser 路径，并把两条路的错误都写进 `download_errors`。
+- 脚本自动下载：agx 生图 → 提取 conversationId → 走 **`cdp-proxy + blob URL canvas`**（`_download_via_cdp`）写文件；若失败则把可操作的 `cdp-proxy` 失败原因写入 `download_errors` 并输出到 stderr。
 
 ### 5. 验收
 
@@ -174,10 +174,9 @@ python3 skills/agx-gemini-image/scripts/agximg.py download \
 2. **懒加载 `src` 为空**：会话页初始 `<img class="image animate">` 的 `src` 常是空字符串、`naturalWidth=0`，CSS 选择器 `img[src*='googleusercontent.com/gg/']` 匹配不到；先滚动，再用 `clickAt` 点按钮（`button:has(img.image)` / `button.image-button`）。
 3. **`clickAt` 算手势**：CDP `Input.dispatchMouseEvent` 的真实鼠标点击能激活图片/触发 Lightbox；普通 JS `el.click()` 不算用户手势。
 4. **blob URL 会话级**：`blob:https://gemini.google.com/<uuid>` 只在原会话页存活期间有效，**必须在新 tab 打开后立刻 canvas 提取**；不能跨会话复用。若提取失败/`base64` 解码失败/魔数不对，脚本会明确提示重新运行 `download`（重新打开会话页拿新 blob URL），不要拿旧 blob 链接重试。
-5. **`servingUrl` 直链 403 且注入 Cookie 的新会话不渲染**：`lh3.googleusercontent.com/gg-dl/...` 没有页面内部签名请求就 403；注入 agx Cookie 的 headless/agent-browser 会话里 `<img>` 常 `naturalWidth=0`。只有用户真实 Chrome 登录态渲染得了 → 所以走 cdp-proxy。
+5. **`servingUrl` 直链 403 且注入 Cookie 的新会话不渲染**：`lh3.googleusercontent.com/gg-dl/...` 没有页面内部签名请求就 403；注入 agx Cookie 的 headless 浏览器会话里 `<img>` 常 `naturalWidth=0`。只有用户真实 Chrome 登录态渲染得了 → 所以必须走 cdp-proxy。
 6. **cdp-proxy 的 `/eval`、`/clickAt` POST body 是原始 JS/CSS 选择器文本，不要 URL-encode**：`curl --data-urlencode` 会把空格变 `+`、括号变 `%28`，导致 JS 解析错误（如 `typeof+document.body` 返回 `number`、`1+1` 报 `Uncaught`）；Python 侧直接发送原始 UTF-8 body。
-7. **`generate` 的兜底**：cdp-proxy 路径失败后，`generate` 才回退旧 `agent-browser`（lightbox > More options > Download）路径；该路径**已弃用/不稳定**（Download 菜单点击常不产生下载事件、`~/Downloads` 可能无新文件、注入 Cookie 会话常不渲染），仅作最后兜底并在 `download_errors` 中记录失败原因。
-8. **手动/截图兜底**（仅当自动路径都不可用时）：在真实 Chrome 里右键图片 → Download image；或 Playwright 对已加载 `<img>`（`complete && naturalWidth>0`）截图（非原始文件，且未渲染完成时截出来是空白占位图）。
+7. **手动/截图兜底**（仅当自动路径不可用时）：在真实 Chrome 里右键图片 → Download image；或 Playwright 对已加载 `<img>`（`complete && naturalWidth>0`）截图（非原始文件，且未渲染完成时截出来是空白占位图）。
 
 ### 失败兜底
 
@@ -193,7 +192,7 @@ python3 skills/agx-gemini-image/scripts/agximg.py download \
 - `agx_task_start` / `agx_task_status`（MCP 工具）也可用，但 janus 模式需要用户批准网络访问。
 - `imageBytes` 在响应帧中始终为 `null`，不要尝试从中提取图片数据。
 - `referenceId` 是 protobuf 编码的引用 ID，不是 base64 图片数据。
-- Cookie 文件 `~/.config/agx/cookie.txt` 是 pair-string 格式（`name=value; name=value`），仅在旧 agent-browser fallback 中注入；不要打印/写入任何 Cookie 内容或文件。
+- Cookie 文件 `~/.config/agx/cookie.txt` 是 pair-string 格式（`name=value; name=value`），仅供 agx 生图调用读取；不要打印/写入任何 Cookie 内容或文件。
 - cdp-proxy 使用本机 Chrome 现有登录会话；脚本只关闭自己创建的 tab，不干扰用户已有标签，不读取/打印 Cookie。
 - 不引入外部 Python 依赖（标准库即可；`sips`/PIL 仅作尺寸解析兜底）。
 

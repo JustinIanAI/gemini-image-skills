@@ -1,0 +1,21 @@
+[project]
+name = "gemini-image-skills"
+version = "1.0.0"
+description = "Template-driven Gemini image generation skills with zero third-party Python runtime dependencies."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.9"
+dependencies = []
+
+[tool.ruff]
+target-version = "py39"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "B", "EXE", "S110", "BLE001", "PLW1510"]
+
+[tool.mypy]
+mypy_path = "skills"
+ignore_missing_imports = true
+warn_unused_configs = true
+explicit_package_bases = true

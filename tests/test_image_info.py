@@ -42,14 +42,16 @@ def _make_webp() -> bytes:
 
 
 class TestImageInfo(unittest.TestCase):
-    def _block_pil_import(self, name: str, *args: Any, **kwargs: Any) -> Any:
-        if name == "PIL" or name.startswith("PIL."):
-            raise ImportError("PIL disabled in test")
-        return builtins.__import__(name, *args, **kwargs)
-
     def test_png_jpeg_webp_and_edge_cases_without_pil_or_sips(self) -> None:
+        real_import = builtins.__import__
+
+        def _block_pil_import(name: str, *args: Any, **kwargs: Any) -> Any:
+            if name == "PIL" or name.startswith("PIL."):
+                raise ImportError("PIL disabled in test")
+            return real_import(name, *args, **kwargs)
+
         with (
-            mock.patch("builtins.__import__", side_effect=self._block_pil_import),
+            mock.patch("builtins.__import__", side_effect=_block_pil_import),
             mock.patch("shutil.which", return_value=None),
             tempfile.TemporaryDirectory() as tmp,
         ):

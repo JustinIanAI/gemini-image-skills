@@ -20,128 +20,63 @@ the generated image via the local cdp-proxy (real Chrome session) because:
 Template catalog comes from the vendored ./data directory (originally curated from
 the awesome-gpt-image-2 project; see ATTRIBUTION.md for provenance and license).
 """
+
 from __future__ import annotations
 
 import argparse
 import base64
+import binascii
 import hashlib
+import importlib
+import ipaddress
 import json
 import math
 import os
 import pathlib
 import re
-import shutil
-import subprocess
 import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from _shared import catalog as _catalog
+    from _shared import image_info as _image_info_mod
+    from _shared import paths as _paths
+else:
+    _skills_root = str(pathlib.Path(__file__).resolve().parents[2])
+    if _skills_root not in sys.path:
+        sys.path.insert(0, _skills_root)
+    _catalog = importlib.import_module("_shared.catalog")
+    _image_info_mod = importlib.import_module("_shared.image_info")
+    _paths = importlib.import_module("_shared.paths")
 
 SKILL_DIR = pathlib.Path(__file__).resolve().parents[1]
-# Vendored template data lives in ./data (originally from awesome-gpt-image-2;
-# see ATTRIBUTION.md). Overridable with --repo or AWESOME_GPT_IMAGE2_DIR.
-DEFAULT_REPO = pathlib.Path(__file__).resolve().parents[3] / "data"
+DEFAULT_REPO = _catalog.DEFAULT_REPO
+repo_root = _catalog.repo_root
+load_library = _catalog.load_library
+parse_template_doc = _catalog.parse_template_doc
+_as_list = _catalog._as_list
+resolve_template_and_subtemplate = _catalog.resolve_template_and_subtemplate
+image_info = _image_info_mod.image_info
+image_info_bytes = _image_info_mod.image_info_bytes
+resolve_safe_output_path = _paths.resolve_safe_output_path
+ensure_safe_sidecar_path = _paths.ensure_safe_sidecar_path
+
 DEFAULT_OUT_DIR = pathlib.Path(__file__).resolve().parents[3] / "outputs"
 ASPECT_DEFAULTS_PATH = SKILL_DIR / "aspect_defaults.json"
-AGX_BIN = pathlib.Path.home() / ".local" / "bin" / "agx"
 AGX_MCP_MODULE = str(pathlib.Path.home() / ".local" / "bin" / "agx")
 DEFAULT_CDP_PROXY = os.environ.get("CDP_PROXY_URL", "http://localhost:3456")
 
+_image_info_bytes = image_info_bytes
+_image_info = image_info
+
 
 # ---------------------------------------------------------------------------
-# Template parsing (read-only upstream data)
+# Template parsing helpers
 # ---------------------------------------------------------------------------
-
-def repo_root(args: argparse.Namespace) -> pathlib.Path:
-    raw = getattr(args, "repo", None) or os.environ.get("AWESOME_GPT_IMAGE2_DIR")
-    root = pathlib.Path(raw).expanduser() if raw else DEFAULT_REPO
-    root = root.resolve()
-    if not (root / "style-library.json").is_file():
-        sys.exit(f"找不到模板数据目录: {root} (默认 {DEFAULT_REPO}；用 --repo 或 AWESOME_GPT_IMAGE2_DIR 指定)")
-    return root
-
-
-def load_library(repo: pathlib.Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    lib = json.loads((repo / "style-library.json").read_text(encoding="utf-8"))
-    cases_data = json.loads((repo / "cases.json").read_text(encoding="utf-8"))
-    return lib, list(cases_data.get("cases") or [])
-
-
-def parse_template_doc(repo: pathlib.Path) -> dict[str, dict[str, Any]]:
-    path = repo.parent / "docs" / "templates.md"
-    if not path.is_file():
-        return {}
-    lines = path.read_text(encoding="utf-8").splitlines()
-    sections: dict[str, dict[str, Any]] = {}
-    cur_anchor: str | None = None
-    cur_heading = ""
-    last_label = ""
-    anchor_re = re.compile(r'<a name="([^"]+)"')
-    label_re = re.compile(r"^\*\*(.+?)\*\*\s*$")
-    fence_re = re.compile(r"^```(\w*)\s*$")
-    n = len(lines)
-    i = 0
-    while i < n:
-        line = lines[i]
-        m = anchor_re.search(line)
-        if m:
-            a = m.group(1)
-            if a.startswith("tpl-"):
-                cur_anchor = a
-                cur_heading = ""
-                last_label = ""
-                sections.setdefault(cur_anchor, {"anchor": cur_anchor, "heading": "", "blocks": []})
-            else:
-                cur_anchor = None
-        if cur_anchor and line.startswith("### "):
-            cur_heading = line[4:].strip()
-            sections[cur_anchor]["heading"] = cur_heading
-        bm = label_re.match(line)
-        if cur_anchor and bm:
-            last_label = bm.group(1).strip()
-        fm = fence_re.match(line)
-        if cur_anchor and fm:
-            lang = fm.group(1) or "text"
-            body: list[str] = []
-            j = i + 1
-            closed = False
-            while j < n:
-                if lines[j].startswith("```"):
-                    closed = True
-                    break
-                if label_re.match(lines[j]):
-                    k = j + 1
-                    while k < n and not lines[k].strip():
-                        k += 1
-                    if k < n and fence_re.match(lines[k]):
-                        break
-                body.append(lines[j])
-                j += 1
-            sections[cur_anchor]["blocks"].append({
-                "title": last_label or f"模板 {len(sections[cur_anchor]['blocks']) + 1}",
-                "lang": lang,
-                "text": "\n".join(body).strip(),
-                "fence_closed": closed or (j < n and lines[j].startswith("```")),
-            })
-            last_label = ""
-            i = j + 1 if closed else j
-            continue
-        i += 1
-    return sections
-
-
-def _as_list(v: Any) -> list[str]:
-    if isinstance(v, str):
-        return [v] if v.strip() else []
-    return [str(x) for x in (v or [])]
-
-
-def _join_zh(v: Any, sep: str = "；") -> str:
-    if isinstance(v, str):
-        return v
-    return sep.join(_as_list(v))
 
 
 def _localized(v: Any, lang: str = "zh") -> str:
@@ -152,7 +87,7 @@ def _localized(v: Any, lang: str = "zh") -> str:
 
 def _localized_all(v: Any) -> str:
     if isinstance(v, dict):
-        parts = []
+        parts: list[str] = []
         for key in ("zh", "en"):
             val = v.get(key)
             if isinstance(val, list):
@@ -195,8 +130,23 @@ SUPPORTED_ASPECT_CODES = ["1:1", "9:16", "16:9", "3:4", "4:3", "3:2", "2:3", "au
 # Ratios we accept when *detecting* an existing phrase in a hand-written prompt.
 # Keeps clock times like 06:00 / 09:12 (and 16:09) from being mistaken for aspect ratios.
 ASPECT_RATIO_WHITELIST = {
-    "1:1", "4:3", "3:4", "16:9", "9:16", "3:2", "2:3", "4:5", "5:4",
-    "21:9", "9:21", "2:1", "1:2", "5:3", "3:5", "6:5", "5:6",
+    "1:1",
+    "4:3",
+    "3:4",
+    "16:9",
+    "9:16",
+    "3:2",
+    "2:3",
+    "4:5",
+    "5:4",
+    "21:9",
+    "9:21",
+    "2:1",
+    "1:2",
+    "5:3",
+    "3:5",
+    "6:5",
+    "5:6",
 }
 
 # Optional orientation/descriptor words before and after <a>:<b>.
@@ -222,7 +172,7 @@ def load_aspect_defaults() -> dict[str, Any]:
             data.update(loaded)
     except FileNotFoundError:
         pass
-    except Exception as e:
+    except (OSError, json.JSONDecodeError) as e:
         sys.exit(f"读取 aspect_defaults.json 失败: {e}")
     merged_phrases = dict(FALLBACK_PHRASES)
     merged_phrases.update(data.get("phrases") or {})
@@ -235,7 +185,9 @@ def canonical_phrase(code: str, defaults: dict[str, Any] | None = None) -> str:
     return d["phrases"].get(code) or FALLBACK_PHRASES.get(code) or f"{code} aspect ratio"
 
 
-def template_default_aspect(template_id: str, defaults: dict[str, Any] | None = None) -> dict[str, Any]:
+def template_default_aspect(
+    template_id: str, defaults: dict[str, Any] | None = None
+) -> dict[str, Any]:
     d = defaults or load_aspect_defaults()
     tdefault = (d.get("template_defaults") or {}).get(template_id)
     gdefault = d.get("global_default") or "1:1"
@@ -266,8 +218,9 @@ def parse_aspect_arg(raw: str) -> str:
             return code
         sys.exit(f"不支持的 --aspect 比例 {code!r}；支持: " + " | ".join(SUPPORTED_ASPECT_CODES))
     sys.exit(
-        f"无法解析 --aspect {raw!r}；支持代号 " + " | ".join(SUPPORTED_ASPECT_CODES)
-        + "，或含比例的短语如 \"vertical 9:16 portrait\""
+        f"无法解析 --aspect {raw!r}；支持代号 "
+        + " | ".join(SUPPORTED_ASPECT_CODES)
+        + '，或含比例的短语如 "vertical 9:16 portrait"'
     )
 
 
@@ -280,16 +233,20 @@ def detect_aspect_phrases(text: str) -> list[dict[str, Any]]:
         # Exact digits must be in whitelist (no leading zeros since regex excludes them).
         if code not in ASPECT_RATIO_WHITELIST:
             continue
-        hits.append({
-            "start": m.start(),
-            "end": m.end(),
-            "text": m.group(0).strip(),
-            "code": code,
-        })
+        hits.append(
+            {
+                "start": m.start(),
+                "end": m.end(),
+                "text": m.group(0).strip(),
+                "code": code,
+            }
+        )
     return hits
 
 
-def resolve_aspect(prompt: str, template_id: str, aspect_arg: str | None) -> tuple[str, dict[str, Any]]:
+def resolve_aspect(
+    prompt: str, template_id: str, aspect_arg: str | None
+) -> tuple[str, dict[str, Any]]:
     """Apply layered aspect priority and return (final_prompt, aspect_info).
 
     Priority: explicit --aspect > template default (aspect_defaults.json) > global default.
@@ -311,7 +268,11 @@ def resolve_aspect(prompt: str, template_id: str, aspect_arg: str | None) -> tup
     if requested and requested.lower() == "auto":
         if matches:
             code = matches[0]["code"]
-            phrase = canonical_phrase(code, defaults) if code in defaults["phrases"] else matches[0]["text"]
+            phrase = (
+                canonical_phrase(code, defaults)
+                if code in defaults["phrases"]
+                else matches[0]["text"]
+            )
             info = {
                 "code": code,
                 "phrase": phrase,
@@ -347,7 +308,7 @@ def resolve_aspect(prompt: str, template_id: str, aspect_arg: str | None) -> tup
         if explicit:
             new_prompt = prompt
             for m in reversed(matches):
-                new_prompt = new_prompt[:m["start"]] + phrase + new_prompt[m["end"]:]
+                new_prompt = new_prompt[: m["start"]] + phrase + new_prompt[m["end"] :]
             final_prompt = new_prompt
             action = "replaced"
             warnings.append(
@@ -360,7 +321,8 @@ def resolve_aspect(prompt: str, template_id: str, aspect_arg: str | None) -> tup
             effective_code = matches[0]["code"]
             effective_phrase = (
                 canonical_phrase(effective_code, defaults)
-                if effective_code in defaults["phrases"] else matches[0]["text"]
+                if effective_code in defaults["phrases"]
+                else matches[0]["text"]
             )
             warnings.append(
                 f"aspect 冲突：prompt 手写画幅为 {old_desc}，模板/全局默认是 {target}；"
@@ -400,12 +362,68 @@ def resolve_aspect(prompt: str, template_id: str, aspect_arg: str | None) -> tup
 # ---------------------------------------------------------------------------
 
 EN_STOP = {
-    "a", "an", "the", "and", "or", "for", "of", "to", "in", "on", "with", "by",
-    "from", "as", "at", "is", "are", "be", "this", "that", "use", "used", "using",
-    "when", "your", "you", "it", "its", "into", "not", "no", "avoid", "keep",
-    "make", "add", "can", "should", "must", "one", "more", "than", "based",
-    "like", "such", "also", "via", "per", "each", "all", "any", "if", "so",
-    "do", "does", "has", "have", "will", "up", "out", "about", "over", "only",
+    "a",
+    "an",
+    "the",
+    "and",
+    "or",
+    "for",
+    "of",
+    "to",
+    "in",
+    "on",
+    "with",
+    "by",
+    "from",
+    "as",
+    "at",
+    "is",
+    "are",
+    "be",
+    "this",
+    "that",
+    "use",
+    "used",
+    "using",
+    "when",
+    "your",
+    "you",
+    "it",
+    "its",
+    "into",
+    "not",
+    "no",
+    "avoid",
+    "keep",
+    "make",
+    "add",
+    "can",
+    "should",
+    "must",
+    "one",
+    "more",
+    "than",
+    "based",
+    "like",
+    "such",
+    "also",
+    "via",
+    "per",
+    "each",
+    "all",
+    "any",
+    "if",
+    "so",
+    "do",
+    "does",
+    "has",
+    "have",
+    "will",
+    "up",
+    "out",
+    "about",
+    "over",
+    "only",
 }
 
 EN_SYNONYMS: dict[str, list[str]] = {
@@ -438,7 +456,10 @@ EN_SYNONYMS: dict[str, list[str]] = {
 
 # Chinese / mixed trigger -> extra query terms (lower weight than original terms).
 ZH_CONCEPT_EXPANSIONS: list[tuple[str, str]] = [
-    (r"信息图|信息图谱|图谱|图解|可视化|知识图|知识卡片|科普图|长图", "infographic diagram chart visualization 信息图 图解 图谱 可视化"),
+    (
+        r"信息图|信息图谱|图谱|图解|可视化|知识图|知识卡片|科普图|长图",
+        "infographic diagram chart visualization 信息图 图解 图谱 可视化",
+    ),
     (r"海报|封面|宣传图|宣传画", "poster campaign 海报"),
     (r"图标|标志|标识|徽标", "icon logo brand identity 图标 logo 品牌"),
     (r"品牌|视觉识别|\bvi\b", "brand identity logo 品牌"),
@@ -450,14 +471,15 @@ ZH_CONCEPT_EXPANSIONS: list[tuple[str, str]] = [
     (r"插画|水彩|水墨|动漫|绘画|艺术|手绘", "illustration art anime watercolor 插画 艺术"),
     (r"分镜|故事|叙事|场景故事|镜头语言", "storyboard scene storytelling narrative 分镜 叙事"),
     (r"古风|历史|朝代|诗词|国风|古典", "history classical dynasty scroll 古风 历史"),
-    (r"文档|白皮书|手册|出版物|图鉴|百科|报告页面", "document publishing manual whitepaper page 文档 白皮书 手册"),
+    (
+        r"文档|白皮书|手册|出版物|图鉴|百科|报告页面",
+        "document publishing manual whitepaper page 文档 白皮书 手册",
+    ),
     (r"拆解|爆炸图|研发|结构图|组件", "breakdown exploded r&d diagram 拆解 爆炸图"),
     (r"界面|截图|仪表盘|dashboard|\bui\b", "ui screenshot interface dashboard 界面 截图"),
     (r"美妆|口红|肤质|护肤|推荐报告", "beauty personalized report 美妆 报告"),
     (r"科学|尺度|微观|宏观|放大", "scientific scale diagram 科学 尺度"),
 ]
-
-NORMS = r"[一-鿿]"
 
 
 def _tokenize(text: str) -> set[str]:
@@ -478,9 +500,9 @@ def _tokenize(text: str) -> set[str]:
             tokens.add(run)
             continue
         for i in range(len(run) - 1):
-            tokens.add(run[i:i + 2])
+            tokens.add(run[i : i + 2])
         for i in range(len(run) - 2):
-            tokens.add(run[i:i + 3])
+            tokens.add(run[i : i + 3])
     return tokens
 
 
@@ -506,10 +528,15 @@ def _build_template_profiles(
     for order, t in enumerate(lib["templates"]):
         fields: list[dict[str, Any]] = []
 
-        def add(label: str, weight: float, text: Any) -> None:
+        def add(
+            label: str,
+            weight: float,
+            text: Any,
+            target_fields: list[dict[str, Any]] = fields,
+        ) -> None:
             toks = _tokenize(_localized_all(text))
             if toks:
-                fields.append({"label": label, "weight": weight, "tokens": toks})
+                target_fields.append({"label": label, "weight": weight, "tokens": toks})
 
         add("标题", 6.0, [t.get("title"), t.get("title")])
         add("ID", 4.5, t.get("id", "").replace("-", " ").replace("_", " "))
@@ -552,7 +579,9 @@ CROSS_CATEGORY_SHARE = 0.6
 
 def _score_candidates(query: str, repo: pathlib.Path, top: int) -> dict[str, Any]:
     lib, cases = load_library(repo)
-    cases_by_id = {c.get("id"): c for c in cases}
+    cases_by_id: dict[int, dict[str, Any]] = {
+        cid: c for c in cases if isinstance(cid := c.get("id"), int)
+    }
     profiles = _build_template_profiles(lib, cases_by_id)
     idf = _compute_idf(profiles)
     qweights = _query_token_weights(query)
@@ -574,44 +603,47 @@ def _score_candidates(query: str, repo: pathlib.Path, top: int) -> dict[str, Any
                 term_vals = term_vals[:10]
             contrib = sum(v for v, _ in term_vals) * f["weight"]
             score += contrib
-            reasons.append({
-                "field": f["label"],
-                "weight": f["weight"],
-                "score": round(contrib, 3),
-                "terms": [tok for _, tok in term_vals[:5]],
-            })
+            reasons.append(
+                {
+                    "field": f["label"],
+                    "weight": f["weight"],
+                    "score": round(contrib, 3),
+                    "terms": [tok for _, tok in term_vals[:5]],
+                }
+            )
         if score <= 0:
             continue
         reasons.sort(key=lambda r: -r["score"])
         # Filter out weak noise from long case prompt bigrams (e.g. vague "做张图").
-        if (
-            score < MIN_SCORE * 0.75
-            and all(r["field"].startswith("案例") and "prompt" in r["field"] for r in reasons)
+        if score < MIN_SCORE * 0.75 and all(
+            r["field"].startswith("案例") and "prompt" in r["field"] for r in reasons
         ):
             continue
         blocks = (docs.get(t["anchor"]) or {}).get("blocks", [])
         sub_idx, sub_title = pick_recommended_subtemplate(blocks)
         aspect = template_default_aspect(t["id"], defaults)
-        scored.append({
-            "order": p["order"],
-            "id": t["id"],
-            "title": t.get("title") or {},
-            "title_zh": _localized(t.get("title"), "zh") or t["id"],
-            "title_en": _localized(t.get("title"), "en"),
-            "category": t.get("category") or "",
-            "description_zh": _localized(t.get("description"), "zh"),
-            "score": round(score, 3),
-            "reasons": reasons,
-            "recommended_subtemplate": sub_title,
-            "recommended_subtemplate_index": sub_idx,
-            "default_aspect": {
-                "code": aspect["code"],
-                "phrase": aspect["phrase"],
-                "source": aspect["source"],
-                "template_default": aspect["template_default"],
-                "global_default": aspect["global_default"],
-            },
-        })
+        scored.append(
+            {
+                "order": p["order"],
+                "id": t["id"],
+                "title": t.get("title") or {},
+                "title_zh": _localized(t.get("title"), "zh") or t["id"],
+                "title_en": _localized(t.get("title"), "en"),
+                "category": t.get("category") or "",
+                "description_zh": _localized(t.get("description"), "zh"),
+                "score": round(score, 3),
+                "reasons": reasons,
+                "recommended_subtemplate": sub_title,
+                "recommended_subtemplate_index": sub_idx,
+                "default_aspect": {
+                    "code": aspect["code"],
+                    "phrase": aspect["phrase"],
+                    "source": aspect["source"],
+                    "template_default": aspect["template_default"],
+                    "global_default": aspect["global_default"],
+                },
+            }
+        )
 
     scored.sort(key=lambda c: (-c["score"], c["order"]))
     top_n = max(1, min(int(top), len(profiles)))
@@ -640,11 +672,13 @@ def _score_candidates(query: str, repo: pathlib.Path, top: int) -> dict[str, Any
     directions: list[dict[str, Any]] = []
     for c in candidates[:3]:
         desc = re.sub(r"^生成", "", c["description_zh"]).strip().rstrip("。；;")
-        directions.append({
-            "template_id": c["id"],
-            "business_direction": desc or c["title_zh"],
-            "title_zh": c["title_zh"],
-        })
+        directions.append(
+            {
+                "template_id": c["id"],
+                "business_direction": desc or c["title_zh"],
+                "title_zh": c["title_zh"],
+            }
+        )
 
     suggested_question: str | None = None
     if ask_user:
@@ -653,7 +687,8 @@ def _score_candidates(query: str, repo: pathlib.Path, top: int) -> dict[str, Any
             for i, d in enumerate(directions):
                 opts.append(f"{chr(65 + i)}. {d['business_direction']}")
             suggested_question = (
-                "你想更接近哪种方向：" + "；".join(opts)
+                "你想更接近哪种方向："
+                + "；".join(opts)
                 + "？也可以补充主题用途、必须出现的文字和期望画幅。"
             )
         else:
@@ -696,11 +731,11 @@ def _print_recommend_text(result: dict[str, Any]) -> None:
     if not cands:
         print("候选模板: 无（意图信息不足，未命中任何模板关键词）")
     for c in cands:
-        print(
-            f"{c['rank']}. {c['id']} — {c['title_zh']}  score={c['score']}  [{c['category']}]"
-        )
+        print(f"{c['rank']}. {c['id']} — {c['title_zh']}  score={c['score']}  [{c['category']}]")
         asp = c["default_aspect"]
-        print(f"   推荐子模板: {c['recommended_subtemplate']} (index={c['recommended_subtemplate_index']})")
+        print(
+            f"   推荐子模板: {c['recommended_subtemplate']} (index={c['recommended_subtemplate_index']})"
+        )
         print(f"   默认画幅: {asp['code']} — {asp['phrase']} (source={asp['source']})")
         reason_parts = []
         for r in c["reasons"][:5]:
@@ -710,7 +745,9 @@ def _print_recommend_text(result: dict[str, Any]) -> None:
     if result["suggested_question"]:
         print(f"建议追问: {result['suggested_question']}")
     elif cands:
-        print("建议: 高置信，直接选 top1 模板并用 show 查看模板填充 prompt；不要向用户反问模板 id/子模板。")
+        print(
+            "建议: 高置信，直接选 top1 模板并用 show 查看模板填充 prompt；不要向用户反问模板 id/子模板。"
+        )
     else:
         print("建议: 向用户追问一句具体想做什么图。")
 
@@ -768,12 +805,14 @@ def cmd_show(args: argparse.Namespace) -> int:
     for cid in (t.get("exampleCases") or [])[: max(0, args.case_limit)]:
         c = cases_by_id.get(cid)
         if c:
-            case_rows.append({
-                "id": cid,
-                "title": c.get("title"),
-                "imageAlt": c.get("imageAlt"),
-                "prompt": c.get("prompt", ""),
-            })
+            case_rows.append(
+                {
+                    "id": cid,
+                    "title": c.get("title"),
+                    "imageAlt": c.get("imageAlt"),
+                    "prompt": c.get("prompt", ""),
+                }
+            )
     aspect = template_default_aspect(t["id"])
     data = {
         "template": t,
@@ -796,19 +835,29 @@ def cmd_show(args: argparse.Namespace) -> int:
         print(json.dumps(out, ensure_ascii=False, indent=2))
         return 0
 
-    print(f"模板: {t['id']} — {_localized(t.get('title'), 'zh')} / {_localized(t.get('title'), 'en')}")
-    print(f"分类: {t.get('category')}  anchor={t['anchor']}  风格={t.get('styles')}  场景={t.get('scenes')}")
+    print(
+        f"模板: {t['id']} — {_localized(t.get('title'), 'zh')} / {_localized(t.get('title'), 'en')}"
+    )
+    print(
+        f"分类: {t.get('category')}  anchor={t['anchor']}  风格={t.get('styles')}  场景={t.get('scenes')}"
+    )
     print(f"标签: {', '.join(_as_list(t.get('tags')))}")
     print(f"默认画幅: {aspect['code']} — {aspect['phrase']} (source={aspect['source']})")
     print("描述: " + _localized_all(t.get("description")))
     print("适用: " + _localized_all(t.get("useWhen")))
     print("指导:")
-    for line in _as_list(t.get("guidance", {}).get("zh") if isinstance(t.get("guidance"), dict) else t.get("guidance")) + \
-            _as_list(t.get("guidance", {}).get("en") if isinstance(t.get("guidance"), dict) else []):
+    for line in _as_list(
+        t.get("guidance", {}).get("zh")
+        if isinstance(t.get("guidance"), dict)
+        else t.get("guidance")
+    ) + _as_list(t.get("guidance", {}).get("en") if isinstance(t.get("guidance"), dict) else []):
         print(f"  - {line}")
     print("避坑:")
-    for line in _as_list(t.get("pitfalls", {}).get("zh") if isinstance(t.get("pitfalls"), dict) else t.get("pitfalls")) + \
-            _as_list(t.get("pitfalls", {}).get("en") if isinstance(t.get("pitfalls"), dict) else []):
+    for line in _as_list(
+        t.get("pitfalls", {}).get("zh")
+        if isinstance(t.get("pitfalls"), dict)
+        else t.get("pitfalls")
+    ) + _as_list(t.get("pitfalls", {}).get("en") if isinstance(t.get("pitfalls"), dict) else []):
         print(f"  - {line}")
     print(f"子模板: {[b['title'] for b in blocks]}")
     if selected_block:
@@ -829,123 +878,142 @@ def cmd_show(args: argparse.Namespace) -> int:
 
 
 # ---------------------------------------------------------------------------
-# Image info helpers
-# ---------------------------------------------------------------------------
-
-def _png_size(data: bytes) -> tuple[int, int] | None:
-    if len(data) >= 24 and data.startswith(b"\x89PNG\r\n\x1a\n") and data[12:16] == b"IHDR":
-        return int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")
-    return None
-
-
-def _jpeg_size(data: bytes) -> tuple[int, int] | None:
-    if not data.startswith(b"\xff\xd8"):
-        return None
-    i = 2
-    n = len(data)
-    while i + 9 < n:
-        if data[i] != 0xFF:
-            i += 1
-            continue
-        marker = data[i + 1]
-        if marker in (0xD8, 0xD9) or 0xD0 <= marker <= 0xD7:
-            i += 2
-            continue
-        if marker == 0x01:
-            i += 2
-            continue
-        seg_len = int.from_bytes(data[i + 2:i + 4], "big")
-        if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
-            if i + 9 <= n:
-                h = int.from_bytes(data[i + 5:i + 7], "big")
-                w = int.from_bytes(data[i + 7:i + 9], "big")
-                return w, h
-        if seg_len < 2:
-            break
-        i += 2 + seg_len
-    return None
-
-
-def _image_info_bytes(data: bytes) -> dict[str, Any]:
-    fmt = "unknown"
-    dims: tuple[int, int] | None = None
-    if data.startswith(b"\xff\xd8\xff"):
-        fmt = "jpeg"
-        dims = _jpeg_size(data)
-    elif data.startswith(b"\x89PNG\r\n\x1a\n"):
-        fmt = "png"
-        dims = _png_size(data)
-    elif data[:4] == b"RIFF" and data[8:12] == b"WEBP":
-        fmt = "webp"
-    return {
-        "format": fmt,
-        "width": dims[0] if dims else None,
-        "height": dims[1] if dims else None,
-        "bytes": len(data),
-    }
-
-
-def _image_info(path: pathlib.Path) -> dict[str, Any]:
-    data = path.read_bytes() if path.is_file() else b""
-    info = _image_info_bytes(data)
-    if info["width"] is None and data:
-        try:
-            from PIL import Image  # type: ignore
-            with Image.open(path) as im:
-                info["width"], info["height"] = im.size
-        except Exception:
-            pass
-    if info["width"] is None and path.is_file():
-        try:
-            if shutil.which("sips"):
-                out = subprocess.run(
-                    ["sips", "-g", "pixelWidth", "-g", "pixelHeight", str(path)],
-                    capture_output=True, text=True, timeout=20,
-                ).stdout
-                w = re.search(r"pixelWidth:\s*(\d+)", out)
-                h = re.search(r"pixelHeight:\s*(\d+)", out)
-                if w and h:
-                    info["width"], info["height"] = int(w.group(1)), int(h.group(1))
-        except Exception:
-            pass
-    return info
-
-
-# ---------------------------------------------------------------------------
 # cdp-proxy blob URL + canvas download (primary / recommended path)
 # ---------------------------------------------------------------------------
 
+_CONV_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,128}$")
+_CONV_URL_PATH_RE = re.compile(r"^/app/((?:c_)?[A-Za-z0-9_-]{4,128})/?$")
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Block all 3xx HTTP redirects to prevent SSRF via redirect."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            f"HTTP redirect blocked ({msg})",
+            headers,
+            fp,
+        )
+
+
+def _build_cdp_opener() -> urllib.request.OpenerDirector:
+    opener = urllib.request.OpenerDirector()
+    opener.add_handler(urllib.request.HTTPHandler())
+    opener.add_handler(_NoRedirectHandler())
+    opener.add_handler(urllib.request.HTTPErrorProcessor())
+    opener.add_handler(urllib.request.HTTPDefaultErrorHandler())
+    return opener
+
+
+_CDP_OPENER = _build_cdp_opener()
+
+
+def _validate_cdp_proxy_url(raw: str) -> str:
+    """Validate that a CDP proxy URL is a bare loopback HTTP origin."""
+    s = (raw or "").strip()
+    if not s:
+        raise ValueError("无效 cdp-proxy 地址: 不能为空")
+    parsed = urllib.parse.urlsplit(s)
+    if parsed.scheme != "http":
+        raise ValueError(
+            f"无效 cdp-proxy 地址: 不支持的协议 {parsed.scheme!r}（仅允许 http:// 本地回环地址）"
+        )
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("无效 cdp-proxy 地址: 不允许包含认证信息")
+    if parsed.path not in ("", "/"):
+        raise ValueError("无效 cdp-proxy 地址: 不允许包含路径片段")
+    if parsed.query or parsed.fragment:
+        raise ValueError("无效 cdp-proxy 地址: 不允许包含查询参数或锚点")
+
+    host = parsed.hostname
+    if not host:
+        raise ValueError("无效 cdp-proxy 地址: 缺少主机名")
+    is_loopback = host.lower() == "localhost"
+    if not is_loopback:
+        try:
+            is_loopback = ipaddress.ip_address(host).is_loopback
+        except ValueError:
+            is_loopback = False
+    if not is_loopback:
+        raise ValueError(
+            f"无效 cdp-proxy 地址: 主机 {host!r} 非本地回环地址 (仅允许 localhost / 127.0.0.1 / ::1)"
+        )
+
+    try:
+        port = parsed.port
+    except ValueError as e:
+        raise ValueError("无效 cdp-proxy 地址: 端口无效") from e
+    if port is None or not (1 <= port <= 65535):
+        raise ValueError("无效 cdp-proxy 地址: 必须指定有效端口 (1-65535)")
+
+    host_fmt = f"[{host}]" if ":" in host else host
+    return f"http://{host_fmt}:{port}"
+
+
 def _norm_conv_id(conversation_id: str) -> str:
     cid = (conversation_id or "").strip()
-    m = re.search(r"/app/([A-Za-z0-9]+)", cid)
-    if m:
+    if not cid:
+        return ""
+    if cid.startswith(("http://", "https://")):
+        parsed = urllib.parse.urlsplit(cid)
+        if parsed.scheme not in ("http", "https") or parsed.hostname != "gemini.google.com":
+            return ""
+        m = _CONV_URL_PATH_RE.fullmatch(parsed.path)
+        if not m:
+            return ""
+        cid = m.group(1)
+    elif cid.startswith("/app/"):
+        m = _CONV_URL_PATH_RE.fullmatch(cid)
+        if not m:
+            return ""
         cid = m.group(1)
     if cid.startswith("c_"):
         cid = cid[2:]
+    if not _CONV_ID_RE.fullmatch(cid):
+        return ""
     return cid
 
 
 def _conversation_url(conversation_id: str) -> str:
-    return f"https://gemini.google.com/app/{_norm_conv_id(conversation_id)}"
+    cid = _norm_conv_id(conversation_id)
+    if not cid:
+        raise ValueError(f"无效 conversationId: {conversation_id!r}")
+    return f"https://gemini.google.com/app/{cid}"
 
 
-def _cdp_http(base: str, method: str, path: str, data: str | None = None, timeout: float = 60) -> Any:
+def _cdp_http(
+    base: str, method: str, path: str, data: str | None = None, timeout: float = 60
+) -> Any:
     """Raw HTTP call to cdp-proxy.
 
     IMPORTANT: /eval and /clickAt read the POST body as raw JS/CSS selector.
     Do NOT URL-encode it (spaces/parentheses would break JS evaluation).
     """
-    url = base.rstrip("/") + path
+    origin = _validate_cdp_proxy_url(base)
+    if not path.startswith("/"):
+        raise ValueError(f"无效 cdp-proxy 请求路径: {path!r}")
+    url = origin + path
     body = data.encode("utf-8") if data is not None else None
     req = urllib.request.Request(url, data=body, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _CDP_OPENER.open(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", "replace")
     except urllib.error.HTTPError as e:
-        detail = e.read().decode("utf-8", "replace")[:400]
-        raise RuntimeError(f"cdp-proxy {method} {path.split('?')[0]} -> HTTP {e.code}: {detail}") from e
+        raise RuntimeError(
+            f"cdp-proxy {method} {path.split('?')[0]} -> HTTP {e.code} ({e.reason})"
+        ) from e
     except urllib.error.URLError as e:
-        raise RuntimeError(f"无法连接 cdp-proxy ({base}): {e.reason}") from e
+        raise RuntimeError(f"无法连接 cdp-proxy ({origin}): {e.reason}") from e
     try:
         return json.loads(raw)
     except json.JSONDecodeError:
@@ -955,18 +1023,31 @@ def _cdp_http(base: str, method: str, path: str, data: str | None = None, timeou
 def _cdp_health(base: str) -> tuple[bool, str]:
     try:
         h = _cdp_http(base, "GET", "/health", timeout=3)
-    except Exception as e:
+    except (RuntimeError, ValueError, OSError) as e:
         return False, str(e)
     if isinstance(h, dict) and h.get("status") == "ok":
         if not h.get("connected"):
-            return False, f"cdp-proxy 已启动但未连接浏览器 (health={json.dumps(h, ensure_ascii=False)})"
+            summary = {"status": h.get("status"), "connected": False}
+            return (
+                False,
+                f"cdp-proxy 已启动但未连接浏览器 (health={json.dumps(summary, ensure_ascii=False)})",
+            )
         return True, json.dumps(h, ensure_ascii=False)
-    return False, f"cdp-proxy /health 异常: {h}"
+    if isinstance(h, dict):
+        summary = {"status": h.get("status"), "connected": h.get("connected")}
+        return False, f"cdp-proxy /health 异常: {json.dumps(summary, ensure_ascii=False)}"
+    return False, f"cdp-proxy /health 返回非 JSON 响应 (type={type(h).__name__})"
 
 
 def _cdp_hint(base: str) -> str:
-    proxy_path = pathlib.Path.home() / ".agents" / "skills" / "web-access" / "scripts" / "cdp-proxy.mjs"
-    shown = str(proxy_path) if proxy_path.exists() else "~/.agents/skills/web-access/scripts/cdp-proxy.mjs"
+    proxy_path = (
+        pathlib.Path.home() / ".agents" / "skills" / "web-access" / "scripts" / "cdp-proxy.mjs"
+    )
+    shown = (
+        str(proxy_path)
+        if proxy_path.exists()
+        else "~/.agents/skills/web-access/scripts/cdp-proxy.mjs"
+    )
     return (
         "cdp-proxy 不可用。启动方式（本机 Chrome 需已登录 Gemini 且开启远程调试开关）：\n"
         f"  node {shown} --browser chrome\n"
@@ -975,7 +1056,9 @@ def _cdp_hint(base: str) -> str:
 
 
 def _cdp_eval(base: str, target: str, expr: str, timeout: float = 30) -> Any:
-    res = _cdp_http(base, "POST", f"/eval?target={urllib.parse.quote(target)}", expr, timeout=timeout)
+    res = _cdp_http(
+        base, "POST", f"/eval?target={urllib.parse.quote(target)}", expr, timeout=timeout
+    )
     if isinstance(res, dict):
         if "value" in res:
             return res["value"]
@@ -1003,24 +1086,31 @@ def _cdp_close(base: str, target: str | None) -> None:
         return
     try:
         _cdp_http(base, "GET", f"/close?target={urllib.parse.quote(target)}", timeout=10)
-    except Exception:
-        pass
+    except (RuntimeError, ValueError, OSError):
+        return
 
 
 def _cdp_scroll(base: str, target: str, y: int = 3000) -> None:
     try:
-        _cdp_http(base, "GET", f"/scroll?target={urllib.parse.quote(target)}&y={y}&direction=down", timeout=10)
-    except Exception:
-        pass
+        _cdp_http(
+            base,
+            "GET",
+            f"/scroll?target={urllib.parse.quote(target)}&y={y}&direction=down",
+            timeout=10,
+        )
+    except (RuntimeError, ValueError, OSError):
+        return
 
 
 def _cdp_click_at(base: str, target: str, selector: str, timeout: float = 20) -> tuple[bool, str]:
     try:
-        res = _cdp_http(base, "POST", f"/clickAt?target={urllib.parse.quote(target)}", selector, timeout=timeout)
+        res = _cdp_http(
+            base, "POST", f"/clickAt?target={urllib.parse.quote(target)}", selector, timeout=timeout
+        )
         if isinstance(res, dict) and (res.get("clicked") or not res.get("error")):
             return True, json.dumps(res, ensure_ascii=False)[:200]
         return False, str(res)[:200]
-    except Exception as e:
+    except (RuntimeError, ValueError, OSError) as e:
         return False, str(e)[:200]
 
 
@@ -1079,11 +1169,36 @@ def _download_via_cdp(
       5) draw <img> to canvas -> toDataURL('image/png'), return base64, decode & write in Python
       6) validate magic/format/size/dimensions, compute sha256, write .meta.json
     """
-    base = (proxy_url or DEFAULT_CDP_PROXY).rstrip("/")
-    conv_norm = _norm_conv_id(conversation_id)
-    conv_url = _conversation_url(conversation_id)
     started = time.time()
     warnings: list[str] = []
+
+    raw_base = proxy_url or DEFAULT_CDP_PROXY
+    try:
+        base = _validate_cdp_proxy_url(raw_base)
+    except ValueError as e:
+        return (
+            False,
+            str(e),
+            {
+                "ok": False,
+                "conversation_id": conversation_id,
+                "download_method": "cdp-proxy-blob-canvas",
+                "elapsed_seconds": round(time.time() - started, 1),
+            },
+        )
+
+    conv_norm = _norm_conv_id(conversation_id)
+    if not conv_norm:
+        return (
+            False,
+            f"无效 conversationId: {conversation_id!r}",
+            {
+                "ok": False,
+                "conversation_id": conversation_id,
+                "download_method": "cdp-proxy-blob-canvas",
+            },
+        )
+    conv_url = _conversation_url(conv_norm)
 
     def log(msg: str) -> None:
         if verbose:
@@ -1091,19 +1206,16 @@ def _download_via_cdp(
 
     ok_health, health_msg = _cdp_health(base)
     if not ok_health:
-        return False, f"{health_msg}\n{_cdp_hint(base)}", {
-            "ok": False,
-            "conversation_id": conversation_id,
-            "download_method": "cdp-proxy-blob-canvas",
-            "elapsed_seconds": round(time.time() - started, 1),
-        }
-
-    if not conv_norm:
-        return False, f"无效 conversationId: {conversation_id!r}", {
-            "ok": False,
-            "conversation_id": conversation_id,
-            "download_method": "cdp-proxy-blob-canvas",
-        }
+        return (
+            False,
+            f"{health_msg}\n{_cdp_hint(base)}",
+            {
+                "ok": False,
+                "conversation_id": conversation_id,
+                "download_method": "cdp-proxy-blob-canvas",
+                "elapsed_seconds": round(time.time() - started, 1),
+            },
+        )
 
     conv_tid: str | None = None
     blob_tid: str | None = None
@@ -1121,7 +1233,7 @@ def _download_via_cdp(
         while time.time() < deadline:
             try:
                 img_state = _cdp_eval_json(base, conv_tid, _CONV_IMG_STATE_JS, timeout=20)
-            except Exception as e:
+            except (RuntimeError, ValueError, OSError, json.JSONDecodeError) as e:
                 img_state = {"error": str(e)}
             log(f"state: {json.dumps(img_state, ensure_ascii=False)[:240]}")
             src = str(img_state.get("src") or "")
@@ -1158,20 +1270,24 @@ def _download_via_cdp(
         h = int(img_state.get("h") or 0)
         if not src.startswith("blob:") or w <= 0:
             detail = json.dumps(img_state, ensure_ascii=False)[:400]
-            return False, (
-                "未能在会话页拿到已加载的 img.image（要求 src=blob: 且 naturalWidth>0）。"
-                f"最后状态: {detail}。排查：确认该会话确实包含生成图、Chrome 中已登录 Gemini、"
-                "页面已滚动加载；若旧会话的 blob 已失效，请重新运行 download 打开会话页获取新的 blob URL"
-                "（blob 是会话级内存引用，不能跨会话复用）。"
-            ), {
-                "ok": False,
-                "conversation_id": conversation_id,
-                "download_method": "cdp-proxy-blob-canvas",
-                "blob_url": src,
-                "last_state": img_state,
-                "click_log": click_log,
-                "elapsed_seconds": round(time.time() - started, 1),
-            }
+            return (
+                False,
+                (
+                    "未能在会话页拿到已加载的 img.image（要求 src=blob: 且 naturalWidth>0）。"
+                    f"最后状态: {detail}。排查：确认该会话确实包含生成图、Chrome 中已登录 Gemini、"
+                    "页面已滚动加载；若旧会话的 blob 已失效，请重新运行 download 打开会话页获取新的 blob URL"
+                    "（blob 是会话级内存引用，不能跨会话复用）。"
+                ),
+                {
+                    "ok": False,
+                    "conversation_id": conversation_id,
+                    "download_method": "cdp-proxy-blob-canvas",
+                    "blob_url": src,
+                    "last_state": img_state,
+                    "click_log": click_log,
+                    "elapsed_seconds": round(time.time() - started, 1),
+                },
+            )
         blob_url = src
         log(f"blob url acquired: {blob_url} ({w}x{h}); opening new tab for canvas extraction")
 
@@ -1181,7 +1297,7 @@ def _download_via_cdp(
         for attempt in range(6):
             try:
                 extract = _cdp_eval_json(base, blob_tid, _EXTRACT_CANVAS_JS, timeout=90)
-            except Exception as e:
+            except (RuntimeError, ValueError, OSError, json.JSONDecodeError) as e:
                 extract = {"error": str(e)}
                 # One retry on transient tab-not-ready / evaluation errors.
             if isinstance(extract, dict) and extract.get("base64"):
@@ -1190,59 +1306,81 @@ def _download_via_cdp(
             time.sleep(1.0)
 
         if not isinstance(extract, dict) or not extract.get("base64"):
-            return False, (
-                "blob URL 已打开但 canvas 提取失败（blob 可能已过期/页面未加载完成）。"
-                f"提取状态: {str(extract)[:300]}。blob URL 是会话级内存引用，"
-                "必须在打开新 tab 后立刻提取；请重新运行 download（不要跨会话复用旧 blob URL）。"
-            ), {
-                "ok": False,
-                "conversation_id": conversation_id,
-                "download_method": "cdp-proxy-blob-canvas",
-                "blob_url": blob_url,
-                "extract_state": {k: (v if k != "base64" else f"<{len(v)} chars>") for k, v in extract.items()} if isinstance(extract, dict) else extract,
-                "elapsed_seconds": round(time.time() - started, 1),
-            }
+            return (
+                False,
+                (
+                    "blob URL 已打开但 canvas 提取失败（blob 可能已过期/页面未加载完成）。"
+                    f"提取状态: {str(extract)[:300]}。blob URL 是会话级内存引用，"
+                    "必须在打开新 tab 后立刻提取；请重新运行 download（不要跨会话复用旧 blob URL）。"
+                ),
+                {
+                    "ok": False,
+                    "conversation_id": conversation_id,
+                    "download_method": "cdp-proxy-blob-canvas",
+                    "blob_url": blob_url,
+                    "extract_state": {
+                        k: (v if k != "base64" else f"<{len(v)} chars>") for k, v in extract.items()
+                    }
+                    if isinstance(extract, dict)
+                    else extract,
+                    "elapsed_seconds": round(time.time() - started, 1),
+                },
+            )
 
         b64 = extract.get("base64") or ""
         try:
             raw = base64.b64decode(b64, validate=True)
-        except Exception as e:
-            return False, (
-                f"canvas base64 解码失败: {e}；blob URL 可能已失效，请重新运行 download。"
-            ), {
-                "ok": False,
-                "conversation_id": conversation_id,
-                "download_method": "cdp-proxy-blob-canvas",
-                "blob_url": blob_url,
-                "elapsed_seconds": round(time.time() - started, 1),
-            }
+        except (binascii.Error, ValueError) as e:
+            return (
+                False,
+                (f"canvas base64 解码失败: {e}；blob URL 可能已失效，请重新运行 download。"),
+                {
+                    "ok": False,
+                    "conversation_id": conversation_id,
+                    "download_method": "cdp-proxy-blob-canvas",
+                    "blob_url": blob_url,
+                    "elapsed_seconds": round(time.time() - started, 1),
+                },
+            )
 
         if not raw:
-            return False, "提取到的图片字节为空；请重新运行 download。", {
-                "ok": False,
-                "conversation_id": conversation_id,
-                "download_method": "cdp-proxy-blob-canvas",
-            }
+            return (
+                False,
+                "提取到的图片字节为空；请重新运行 download。",
+                {
+                    "ok": False,
+                    "conversation_id": conversation_id,
+                    "download_method": "cdp-proxy-blob-canvas",
+                },
+            )
 
-        info = _image_info_bytes(raw)
+        info = image_info_bytes(raw)
         if info["format"] not in ("png", "jpeg"):
-            return False, (
-                f"提取结果魔数不是 PNG/JPEG（format={info['format']}, head={raw[:8].hex()}）；"
-                "blob URL 可能已过期，请重新运行 download。"
-            ), {
-                "ok": False,
-                "conversation_id": conversation_id,
-                "download_method": "cdp-proxy-blob-canvas",
-                "blob_url": blob_url,
-                "elapsed_seconds": round(time.time() - started, 1),
-            }
+            return (
+                False,
+                (
+                    f"提取结果魔数不是 PNG/JPEG（format={info['format']}, head={raw[:8].hex()}）；"
+                    "blob URL 可能已过期，请重新运行 download。"
+                ),
+                {
+                    "ok": False,
+                    "conversation_id": conversation_id,
+                    "download_method": "cdp-proxy-blob-canvas",
+                    "blob_url": blob_url,
+                    "elapsed_seconds": round(time.time() - started, 1),
+                },
+            )
         if not info["width"] or not info["height"]:
-            return False, "无法解析提取图片的宽高；请重新运行 download。", {
-                "ok": False,
-                "conversation_id": conversation_id,
-                "download_method": "cdp-proxy-blob-canvas",
-                "blob_url": blob_url,
-            }
+            return (
+                False,
+                "无法解析提取图片的宽高；请重新运行 download。",
+                {
+                    "ok": False,
+                    "conversation_id": conversation_id,
+                    "download_method": "cdp-proxy-blob-canvas",
+                    "blob_url": blob_url,
+                },
+            )
 
         canvas_w = int(extract.get("width") or 0)
         canvas_h = int(extract.get("height") or 0)
@@ -1252,7 +1390,9 @@ def _download_via_cdp(
                 f"{info['width']}x{info['height']} 不一致"
             )
 
-        target_path.parent.mkdir(parents=True, exist_ok=True)
+        out_dir = target_path.parent.resolve()
+        sidecar = ensure_safe_sidecar_path(out_dir, target_path)
+        out_dir.mkdir(parents=True, exist_ok=True)
         target_path.write_bytes(raw)
         sha = hashlib.sha256(raw).hexdigest()
         elapsed = round(time.time() - started, 1)
@@ -1279,19 +1419,22 @@ def _download_via_cdp(
             "elapsed": elapsed,
             "created_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         }
-        sidecar = target_path.with_suffix(target_path.suffix + ".meta.json")
         sidecar.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
         return True, "cdp-proxy-blob-canvas", meta
 
-    except Exception as e:
-        return False, f"cdp-proxy 下载异常: {e}", {
-            "ok": False,
-            "conversation_id": conversation_id,
-            "download_method": "cdp-proxy-blob-canvas",
-            "blob_url": blob_url,
-            "click_log": click_log,
-            "elapsed_seconds": round(time.time() - started, 1),
-        }
+    except (RuntimeError, ValueError, OSError, json.JSONDecodeError) as e:
+        return (
+            False,
+            f"cdp-proxy 下载异常: {e}",
+            {
+                "ok": False,
+                "conversation_id": conversation_id,
+                "download_method": "cdp-proxy-blob-canvas",
+                "blob_url": blob_url,
+                "click_log": click_log,
+                "elapsed_seconds": round(time.time() - started, 1),
+            },
+        )
     finally:
         _cdp_close(base, blob_tid)
         _cdp_close(base, conv_tid)
@@ -1300,13 +1443,21 @@ def _download_via_cdp(
 def cmd_download(args: argparse.Namespace) -> int:
     conv = args.conversation.strip()
     conv_norm = _norm_conv_id(conv)
-    name = (args.name or f"gemini-{conv_norm[:12] or 'image'}.png").strip()
-    if not pathlib.Path(name).suffix:
-        name += ".png"
+    if not conv_norm:
+        sys.exit(f"无效 conversationId: {conv!r}")
     out_dir = pathlib.Path(args.out).expanduser().resolve()
-    target = out_dir / name
+    raw_name = args.name if args.name is not None else f"gemini-{conv_norm[:12]}.png"
+    try:
+        target = resolve_safe_output_path(out_dir, raw_name, ".png")
+        ensure_safe_sidecar_path(out_dir, target)
+    except ValueError as e:
+        sys.exit(str(e))
     ok, msg, meta = _download_via_cdp(
-        conv, target, timeout=args.timeout, proxy_url=args.proxy, verbose=args.verbose,
+        conv,
+        target,
+        timeout=args.timeout,
+        proxy_url=args.proxy,
+        verbose=args.verbose,
     )
     if ok:
         print(json.dumps(meta, ensure_ascii=False, indent=2))
@@ -1321,29 +1472,15 @@ def cmd_download(args: argparse.Namespace) -> int:
 # agx image generation
 # ---------------------------------------------------------------------------
 
+
 def cmd_generate(args: argparse.Namespace) -> int:
     repo = repo_root(args)
-    lib, _ = load_library(repo)
-    tmap = {t["id"]: t for t in lib["templates"]}
-    if args.template not in tmap:
-        sys.exit(f"未知模板 id: {args.template!r}；用 `list` 或 `recommend` 查看")
-    t = tmap[args.template]
-
-    subtemplate_title = None
-    docs = parse_template_doc(repo)
-    blocks = (docs.get(t["anchor"]) or {}).get("blocks", [])
-    if args.subtemplate:
-        hit = [
-            b for b in blocks
-            if args.subtemplate.lower() in b["title"].lower()
-            or args.subtemplate == str(blocks.index(b) + 1)
-        ]
-        if not hit:
-            sys.exit(
-                f"模板 {t['id']} 的 anchor={t['anchor']} 下没有子模板 {args.subtemplate!r}；"
-                f"可用: {[b['title'] for b in blocks]}"
-            )
-        subtemplate_title = hit[0]["title"]
+    t, subtemplate_title = resolve_template_and_subtemplate(
+        repo,
+        args.template,
+        args.subtemplate,
+        unknown_template_hint="用 `list` 或 `recommend` 查看",
+    )
 
     prompt = ""
     if args.prompt_file:
@@ -1353,13 +1490,13 @@ def cmd_generate(args: argparse.Namespace) -> int:
     elif getattr(args, "intent", None):
         sys.exit(
             "收到 --intent 但缺少 --prompt/--prompt-file：generate 不会自动生成完整 prompt。\n"
-            f"请先运行 `agximg.py recommend \"{args.intent}\"` 选模板，用 `agximg.py show {args.template}` "
+            f'请先运行 `agximg.py recommend "{args.intent}"` 选模板，用 `agximg.py show {args.template}` '
             "查看模板原文/JSON 进阶模板，由 Agent 填好完整 prompt 写入文件后再用 --prompt-file 传入。"
         )
     else:
         sys.exit(
             "需要 --prompt 或 --prompt-file（按所选模板结构填好的最终生图 prompt）；"
-            "不知道选哪个模板可先运行 `agximg.py recommend \"<意图>\"`"
+            '不知道选哪个模板可先运行 `agximg.py recommend "<意图>"`'
         )
     if not prompt:
         sys.exit("prompt 为空")
@@ -1377,11 +1514,13 @@ def cmd_generate(args: argparse.Namespace) -> int:
         return 0
 
     out_dir = pathlib.Path(args.out).expanduser().resolve()
+    raw_name = args.name if args.name is not None else f"{args.template}.jpg"
+    try:
+        target = resolve_safe_output_path(out_dir, raw_name, ".jpg")
+        sidecar = ensure_safe_sidecar_path(out_dir, target)
+    except ValueError as e:
+        sys.exit(str(e))
     out_dir.mkdir(parents=True, exist_ok=True)
-    name = args.name or f"{args.template}.jpg"
-    if not pathlib.Path(name).suffix:
-        name += ".jpg"
-    target = (out_dir / name).resolve()
 
     # --- Use agx stream_gemini_turn to generate image ---
     sys.path.insert(0, AGX_MCP_MODULE)
@@ -1397,7 +1536,8 @@ def cmd_generate(args: argparse.Namespace) -> int:
     started = time.time()
     summary = ga.stream_gemini_turn(
         final_prompt,
-        state, cookie,
+        state,
+        cookie,
         model=args.model or "hydrogen",
         effort=args.effort or "low",
         transport=args.transport or "http",
@@ -1410,15 +1550,23 @@ def cmd_generate(args: argparse.Namespace) -> int:
 
     serving_url, img_meta = _find_serving_url(captured)
     conversation_id = _find_conversation_id(captured)
-    model_actual = summary.get("modelAttributionName") or summary.get("meta", {}).get("model_display") or args.model
+    model_actual = (
+        summary.get("modelAttributionName")
+        or summary.get("meta", {}).get("model_display")
+        or args.model
+    )
 
-    # Download: cdp-proxy blob URL + canvas.
+    # Download via cdp-proxy blob URL + canvas.
     download_ok = False
     download_method = "not-attempted"
     download_errors: list[str] = []
     if conversation_id:
         ok_cdp, method_or_err, dmeta = _download_via_cdp(
-            conversation_id, target, timeout=120, proxy_url=None, verbose=False,
+            conversation_id,
+            target,
+            timeout=120,
+            proxy_url=None,
+            verbose=False,
         )
         if ok_cdp:
             download_ok = True
@@ -1435,8 +1583,12 @@ def cmd_generate(args: argparse.Namespace) -> int:
         download_errors.append("未从 agx 响应提取到 conversationId，无法走 cdp-proxy 下载路径")
         print("[agx] 未提取到 conversationId，无法自动下载", file=sys.stderr)
 
-    info = _image_info(target) if target.is_file() else {"format": "unknown", "width": None, "height": None, "bytes": 0}
-    ok = download_ok and info["format"] in ("jpeg", "png", "webp") and info["bytes"] > 0
+    info: dict[str, Any] = (
+        image_info(target)
+        if target.is_file()
+        else {"format": "unknown", "width": None, "height": None, "bytes": 0}
+    )
+    ok = download_ok and info["format"] in ("jpeg", "png", "webp") and int(info["bytes"]) > 0
 
     meta = {
         "ok": ok,
@@ -1457,12 +1609,14 @@ def cmd_generate(args: argparse.Namespace) -> int:
         "download_ok": download_ok,
         "download_errors": download_errors,
         "image": info,
-        "agx_summary_text": (summary.get("text") or summary.get("summary", {}).get("text") or "")[:500],
+        "agx_summary_text": (summary.get("text") or summary.get("summary", {}).get("text") or "")[
+            :500
+        ],
         "created_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
     }
     if target.is_file():
         meta["sha256"] = hashlib.sha256(target.read_bytes()).hexdigest()
-    sidecar = target.with_suffix(target.suffix + ".meta.json")
+    sidecar = ensure_safe_sidecar_path(out_dir, target)
     sidecar.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
     print(json.dumps(meta, ensure_ascii=False, indent=2))
     return 0 if ok else 1
@@ -1476,12 +1630,12 @@ def _find_serving_url(items: list[dict[str, Any]]) -> tuple[str | None, dict[str
         if m:
             serving_url = m.group(0)
             meta_m = re.search(r'"imageMetadata":\s*\{([^}]+)\}', blob)
-            meta = {}
+            meta: dict[str, Any] = {}
             if meta_m:
                 try:
                     meta = json.loads("{" + meta_m.group(1) + "}")
-                except Exception:
-                    pass
+                except json.JSONDecodeError:
+                    meta = {}
             return serving_url, meta
     return None, None
 
@@ -1490,7 +1644,7 @@ def _find_conversation_id(items: list[dict[str, Any]]) -> str:
     """Extract conversationId from raw stream items."""
     for item in items:
         blob = json.dumps(item, ensure_ascii=False)
-        m = re.search(r'"conversationId":\s*"([^"]+)"', blob)
+        m = re.search(r'"conversationId":\s*"((?:c_)?[A-Za-z0-9_-]{4,128})"', blob)
         if m:
             return m.group(1)
     return ""
@@ -1500,6 +1654,7 @@ def _find_conversation_id(items: list[dict[str, Any]]) -> str:
 # CLI
 # ---------------------------------------------------------------------------
 
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="模板库(内置 data/) + agx (Gemini web MCP) 生图")
     p.add_argument("--repo", help="awesome-gpt-image-2 仓库路径")
@@ -1507,7 +1662,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("list", help="列出 22 个模板").set_defaults(func=cmd_list)
 
-    r = sub.add_parser("recommend", help="按自然语言意图给模板打分（自动选模板 + 默认子模板 + 默认画幅 + 置信度）")
+    r = sub.add_parser(
+        "recommend", help="按自然语言意图给模板打分（自动选模板 + 默认子模板 + 默认画幅 + 置信度）"
+    )
     r.add_argument("intent", help="中文或英文意图（用户自然语言）")
     r.add_argument("--top", type=int, default=3, help="返回候选数（默认 3）")
     r.add_argument("--json", action="store_true", help="输出 JSON")
@@ -1523,33 +1680,62 @@ def build_parser() -> argparse.ArgumentParser:
     sh.add_argument("template", help="模板 id")
     sh.add_argument("--subtemplate", help="子模板标题子串或序号（默认优先 JSON 进阶模板）")
     sh.add_argument("--case-limit", type=int, default=2, help="示例案例数量（默认 2）")
-    sh.add_argument("--max-chars", type=int, default=3000, help="子模板/案例 prompt 最大字符数（0=不限）")
+    sh.add_argument(
+        "--max-chars", type=int, default=3000, help="子模板/案例 prompt 最大字符数（0=不限）"
+    )
     sh.add_argument("--json", action="store_true", help="输出 JSON")
     sh.set_defaults(func=cmd_show)
 
-    g = sub.add_parser("generate", help="用选中的模板 prompt 调用 agx 生图（支持 --aspect 与 --dry-run）")
+    g = sub.add_parser(
+        "generate", help="用选中的模板 prompt 调用 agx 生图（支持 --aspect 与 --dry-run）"
+    )
     g.add_argument("--template", required=True, help="模板 id（必须来自 style-library.json）")
     g.add_argument("--subtemplate", help="可选：docs/templates.md 中的子模板标题或序号（校验用）")
     g.add_argument("-p", "--prompt", help="按模板填好的最终 prompt")
     g.add_argument("--prompt-file", help="从文件读取最终 prompt")
-    g.add_argument("--intent", help="原始用户意图（仅记录/缺失 prompt 时提示先 recommend；不会自动生成 prompt）")
-    g.add_argument("--aspect", help="显式画幅：1:1|9:16|16:9|3:4|4:3|3:2|2:3|auto，或短语 vertical 9:16 portrait")
-    g.add_argument("--dry-run", action="store_true", help="只解析/打印最终 prompt 与生效 aspect，不调用 agx、不写文件")
+    g.add_argument(
+        "--intent",
+        help="原始用户意图（仅记录/缺失 prompt 时提示先 recommend；不会自动生成 prompt）",
+    )
+    g.add_argument(
+        "--aspect",
+        help="显式画幅：1:1|9:16|16:9|3:4|4:3|3:2|2:3|auto，或短语 vertical 9:16 portrait",
+    )
+    g.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="只解析/打印最终 prompt 与生效 aspect，不调用 agx、不写文件",
+    )
     g.add_argument("--name", help="输出文件名（默认 <template>.jpg）")
     g.add_argument("--out", default=str(DEFAULT_OUT_DIR), help="输出目录（默认项目 outputs/）")
     g.add_argument("--model", default="hydrogen", help="agx 模型代号（hydrogen/neon/auto）")
     g.add_argument("--effort", default="low", help="思考强度（low/medium/high/max）")
     g.add_argument("--transport", default="http", choices=["http", "webchannel"], help="传输通道")
-    g.add_argument("--feature-mode", default="remy", choices=["auto", "remy", "janus", "vesper", "chat"], help="Agent 子模式")
+    g.add_argument(
+        "--feature-mode",
+        default="remy",
+        choices=["auto", "remy", "janus", "vesper", "chat"],
+        help="Agent 子模式",
+    )
     g.add_argument("--timeout", type=int, default=300, help="agx 流式超时秒数")
     g.set_defaults(func=cmd_generate)
 
-    d = sub.add_parser("download", help="通过 cdp-proxy + blob URL canvas 从已有 Gemini 会话导出图片")
-    d.add_argument("--conversation", required=True, help="agx conversationId（c_xxx 或去掉 c_ 前缀的 xxx）")
+    d = sub.add_parser(
+        "download", help="通过 cdp-proxy + blob URL canvas 从已有 Gemini 会话导出图片"
+    )
+    d.add_argument(
+        "--conversation", required=True, help="agx conversationId（c_xxx 或去掉 c_ 前缀的 xxx）"
+    )
     d.add_argument("--name", help="输出文件名（默认 gemini-<conv>.png；无后缀自动加 .png）")
     d.add_argument("--out", default=str(DEFAULT_OUT_DIR), help="输出目录（默认项目 outputs/）")
-    d.add_argument("--timeout", type=int, default=120, help="等待会话页加载/图片渲染的秒数（默认 120）")
-    d.add_argument("--proxy", default=DEFAULT_CDP_PROXY, help="cdp-proxy 地址（默认 http://localhost:3456 或 CDP_PROXY_URL）")
+    d.add_argument(
+        "--timeout", type=int, default=120, help="等待会话页加载/图片渲染的秒数（默认 120）"
+    )
+    d.add_argument(
+        "--proxy",
+        default=DEFAULT_CDP_PROXY,
+        help="cdp-proxy 地址（默认 http://localhost:3456 或 CDP_PROXY_URL）",
+    )
     d.add_argument("--verbose", action="store_true", help="打印 cdp 流程调试日志到 stderr")
     d.set_defaults(func=cmd_download)
 
@@ -1562,7 +1748,9 @@ def cmd_list(args: argparse.Namespace) -> int:
     defaults = load_aspect_defaults()
     for t in lib["templates"]:
         title = _localized(t.get("title"), "zh") or _localized(t.get("title"), "en")
-        tdef = (defaults.get("template_defaults") or {}).get(t["id"]) or defaults.get("global_default", "1:1")
+        tdef = (defaults.get("template_defaults") or {}).get(t["id"]) or defaults.get(
+            "global_default", "1:1"
+        )
         print(
             f"{t['id']:<28} {title:<14} {t.get('category', ''):<24} "
             f"aspect={tdef:<5} anchor={t['anchor']}  cases={t.get('exampleCases')}"

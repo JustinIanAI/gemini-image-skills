@@ -57,9 +57,7 @@ class TestAgximgGenerate(unittest.TestCase):
         fake_agx_cli.load_state = lambda: {"state": "ok"}
         fake_agx_cli.load_cookie = lambda: "SID=fake; __Secure-1PSID=fake"
 
-        def fake_stream_gemini_turn(
-            prompt, state, cookie, *, on_frame=None, **kwargs
-        ):
+        def fake_stream_gemini_turn(prompt, state, cookie, *, on_frame=None, **kwargs):
             if on_frame:
                 on_frame(
                     {},
@@ -80,14 +78,17 @@ class TestAgximgGenerate(unittest.TestCase):
             stdout_buf = io.StringIO()
             stderr_buf = io.StringIO()
 
-            with mock.patch.dict(sys.modules, {"agx_cli": fake_agx_cli}), \
-                 mock.patch.object(
-                     self.agximg,
-                     "_download_via_cdp",
-                     return_value=(False, cdp_error, {}),
-                 ) as mock_cdp, \
-                 contextlib.redirect_stdout(stdout_buf), \
-                 contextlib.redirect_stderr(stderr_buf):
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.dict(sys.modules, {"agx_cli": fake_agx_cli}))
+                mock_cdp = stack.enter_context(
+                    mock.patch.object(
+                        self.agximg,
+                        "_download_via_cdp",
+                        return_value=(False, cdp_error, {}),
+                    )
+                )
+                stack.enter_context(contextlib.redirect_stdout(stdout_buf))
+                stack.enter_context(contextlib.redirect_stderr(stderr_buf))
                 rc = self.agximg.cmd_generate(args)
 
             self.assertEqual(rc, 1)
@@ -140,9 +141,7 @@ class TestAgximgGenerate(unittest.TestCase):
         fake_agx_cli.load_state = lambda: {"state": "ok"}
         fake_agx_cli.load_cookie = lambda: "SID=fake"
 
-        def fake_stream_gemini_turn(
-            prompt, state, cookie, *, on_frame=None, **kwargs
-        ):
+        def fake_stream_gemini_turn(prompt, state, cookie, *, on_frame=None, **kwargs):
             if on_frame:
                 on_frame(
                     {},
@@ -158,10 +157,11 @@ class TestAgximgGenerate(unittest.TestCase):
             stdout_buf = io.StringIO()
             stderr_buf = io.StringIO()
 
-            with mock.patch.dict(sys.modules, {"agx_cli": fake_agx_cli}), \
-                 mock.patch.object(self.agximg, "_download_via_cdp") as mock_cdp, \
-                 contextlib.redirect_stdout(stdout_buf), \
-                 contextlib.redirect_stderr(stderr_buf):
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.dict(sys.modules, {"agx_cli": fake_agx_cli}))
+                mock_cdp = stack.enter_context(mock.patch.object(self.agximg, "_download_via_cdp"))
+                stack.enter_context(contextlib.redirect_stdout(stdout_buf))
+                stack.enter_context(contextlib.redirect_stderr(stderr_buf))
                 rc = self.agximg.cmd_generate(args)
 
             self.assertEqual(rc, 1)
@@ -185,8 +185,7 @@ class TestAgximgGenerate(unittest.TestCase):
             stdout_buf = io.StringIO()
             stderr_buf = io.StringIO()
 
-            with contextlib.redirect_stdout(stdout_buf), \
-                 contextlib.redirect_stderr(stderr_buf):
+            with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
                 rc = self.agximg.cmd_generate(args)
 
             self.assertEqual(rc, 0)

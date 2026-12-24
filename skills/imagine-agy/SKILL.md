@@ -50,7 +50,7 @@ python3 skills/imagine-agy/scripts/gptimg.py generate \
 - `--subtemplate` 会校验该标题确实位于模板 anchor 对应的 `docs/templates.md` 小节中（可选，推荐填写）。
 - 默认模型 `Gemini 4 Hydrogen (Low)`，可用 `--model` 换成 agy 识别的其他模型（如 `Gemini 4 Carbon (High)`）。
 - 输出落在 `outputs/<name>.jpg`（脚本保证绝对路径），并写出 `<name>.jpg.meta.json`（模板 id、子模板、prompt、尺寸、格式、字节数、sha256、elapsed、agy 输出尾部）。
-- 脚本已内置 imagine-agy 的注意点：`--mode auto`（实测可自动放行 `generate_image` 与命令，无需 `--dangerously-skip-permissions`）、`--add-dir <输出目录>`、绝对路径、「save it to exactly <abs>」措辞、`--print-timeout`。
+- 脚本已内置 imagine-agy 的安全与执行约束：`--name` 仅接受安全文件名并限制落盘在 `--out` 目录内、prompt 以 JSON 数据块隔离传入、仅要求 `agy` 调用 `generate_image`（不执行任何 shell 命令）、`--add-dir <输出目录>`、绝对路径、`--print-timeout`；`--mode` 默认 `auto`（可按需传 `accept-edits` 或 `plan` 以收紧权限，无需 `--dangerously-skip-permissions`）。
 
 ### 5. 验收
 

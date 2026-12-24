@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import builtins
+import contextlib
 import importlib
 import struct
 import sys
@@ -50,11 +51,10 @@ class TestImageInfo(unittest.TestCase):
                 raise ImportError("PIL disabled in test")
             return real_import(name, *args, **kwargs)
 
-        with (
-            mock.patch("builtins.__import__", side_effect=_block_pil_import),
-            mock.patch("shutil.which", return_value=None),
-            tempfile.TemporaryDirectory() as tmp,
-        ):
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch("builtins.__import__", side_effect=_block_pil_import))
+            stack.enter_context(mock.patch("shutil.which", return_value=None))
+            tmp = stack.enter_context(tempfile.TemporaryDirectory())
             root = Path(tmp)
 
             png_path = root / "sample.png"

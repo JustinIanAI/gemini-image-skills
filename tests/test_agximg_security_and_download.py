@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import http.server
 import importlib.util
 import io
@@ -304,16 +305,17 @@ class TestAgximgSecurityAndDownload(unittest.TestCase):
             )
             stdout_buf = io.StringIO()
             stderr_buf = io.StringIO()
-            with (
-                mock.patch.dict(sys.modules, {"agx_cli": fake_agx}),
-                mock.patch.object(
-                    agximg,
-                    "_download_via_cdp",
-                    return_value=(False, "cdp-proxy offline", {"ok": False}),
-                ),
-                mock.patch("sys.stdout", stdout_buf),
-                mock.patch("sys.stderr", stderr_buf),
-            ):
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.dict(sys.modules, {"agx_cli": fake_agx}))
+                stack.enter_context(
+                    mock.patch.object(
+                        agximg,
+                        "_download_via_cdp",
+                        return_value=(False, "cdp-proxy offline", {"ok": False}),
+                    )
+                )
+                stack.enter_context(mock.patch("sys.stdout", stdout_buf))
+                stack.enter_context(mock.patch("sys.stderr", stderr_buf))
                 rc = agximg.cmd_generate(args)
 
             self.assertEqual(rc, 1)

@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import re
-import shutil
-import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -88,6 +86,9 @@ def image_info(path: Path) -> dict[str, Any]:
         except (ImportError, OSError, ValueError):
             info["width"], info["height"] = None, None
     if info["width"] is None and path.is_file():
+        import shutil
+        import subprocess
+
         sips_bin = shutil.which("sips")
         if sips_bin:
             try:

@@ -10,14 +10,10 @@ Antigravity CLI (`agy`).
 from __future__ import annotations
 
 import argparse
-import hashlib
 import importlib
 import json
 import re
-import shutil
-import subprocess
 import sys
-import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -178,6 +174,11 @@ def cmd_generate(args: argparse.Namespace) -> int:
         sidecar = ensure_safe_sidecar_path(out_dir, target)
     except ValueError as e:
         sys.exit(str(e))
+
+    import hashlib
+    import shutil
+    import subprocess
+    import time
 
     agy = shutil.which("agy") or str(Path.home() / ".local" / "bin" / "agy")
     if not Path(agy).exists():

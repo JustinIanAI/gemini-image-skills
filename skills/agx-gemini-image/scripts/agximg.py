@@ -24,24 +24,18 @@ the awesome-gpt-image-2 project; see ATTRIBUTION.md for provenance and license).
 from __future__ import annotations
 
 import argparse
-import base64
-import binascii
-import hashlib
 import importlib
-import ipaddress
 import json
 import math
 import os
 import pathlib
 import re
 import sys
-import time
-import urllib.error
-import urllib.parse
-import urllib.request
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    import urllib.request
+
     from _shared import catalog as _catalog
     from _shared import image_info as _image_info_mod
     from _shared import paths as _paths
@@ -885,28 +879,33 @@ _CONV_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,128}$")
 _CONV_URL_PATH_RE = re.compile(r"^/app/((?:c_)?[A-Za-z0-9_-]{4,128})/?$")
 
 
-class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Block all 3xx HTTP redirects to prevent SSRF via redirect."""
-
-    def redirect_request(
-        self,
-        req: urllib.request.Request,
-        fp: Any,
-        code: int,
-        msg: str,
-        headers: Any,
-        newurl: str,
-    ) -> urllib.request.Request | None:
-        raise urllib.error.HTTPError(
-            req.full_url,
-            code,
-            f"HTTP redirect blocked ({msg})",
-            headers,
-            fp,
-        )
+_CDP_OPENER: urllib.request.OpenerDirector | None = None
 
 
 def _build_cdp_opener() -> urllib.request.OpenerDirector:
+    import urllib.error
+    import urllib.request
+
+    class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+        """Block all 3xx HTTP redirects to prevent SSRF via redirect."""
+
+        def redirect_request(
+            self,
+            req: urllib.request.Request,
+            fp: Any,
+            code: int,
+            msg: str,
+            headers: Any,
+            newurl: str,
+        ) -> urllib.request.Request | None:
+            raise urllib.error.HTTPError(
+                req.full_url,
+                code,
+                f"HTTP redirect blocked ({msg})",
+                headers,
+                fp,
+            )
+
     opener = urllib.request.OpenerDirector()
     opener.add_handler(urllib.request.HTTPHandler())
     opener.add_handler(_NoRedirectHandler())
@@ -915,11 +914,17 @@ def _build_cdp_opener() -> urllib.request.OpenerDirector:
     return opener
 
 
-_CDP_OPENER = _build_cdp_opener()
+def _get_cdp_opener() -> urllib.request.OpenerDirector:
+    global _CDP_OPENER
+    if _CDP_OPENER is None:
+        _CDP_OPENER = _build_cdp_opener()
+    return _CDP_OPENER
 
 
 def _validate_cdp_proxy_url(raw: str) -> str:
     """Validate that a CDP proxy URL is a bare loopback HTTP origin."""
+    import urllib.parse
+
     s = (raw or "").strip()
     if not s:
         raise ValueError("无效 cdp-proxy 地址: 不能为空")
@@ -940,6 +945,8 @@ def _validate_cdp_proxy_url(raw: str) -> str:
         raise ValueError("无效 cdp-proxy 地址: 缺少主机名")
     is_loopback = host.lower() == "localhost"
     if not is_loopback:
+        import ipaddress
+
         try:
             is_loopback = ipaddress.ip_address(host).is_loopback
         except ValueError:
@@ -965,6 +972,8 @@ def _norm_conv_id(conversation_id: str) -> str:
     if not cid:
         return ""
     if cid.startswith(("http://", "https://")):
+        import urllib.parse
+
         parsed = urllib.parse.urlsplit(cid)
         if parsed.scheme not in ("http", "https") or parsed.hostname != "gemini.google.com":
             return ""
@@ -999,6 +1008,9 @@ def _cdp_http(
     IMPORTANT: /eval and /clickAt read the POST body as raw JS/CSS selector.
     Do NOT URL-encode it (spaces/parentheses would break JS evaluation).
     """
+    import urllib.error
+    import urllib.request
+
     origin = _validate_cdp_proxy_url(base)
     if not path.startswith("/"):
         raise ValueError(f"无效 cdp-proxy 请求路径: {path!r}")
@@ -1006,7 +1018,7 @@ def _cdp_http(
     body = data.encode("utf-8") if data is not None else None
     req = urllib.request.Request(url, data=body, method=method)
     try:
-        with _CDP_OPENER.open(req, timeout=timeout) as resp:
+        with _get_cdp_opener().open(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", "replace")
     except urllib.error.HTTPError as e:
         raise RuntimeError(
@@ -1056,6 +1068,8 @@ def _cdp_hint(base: str) -> str:
 
 
 def _cdp_eval(base: str, target: str, expr: str, timeout: float = 30) -> Any:
+    import urllib.parse
+
     res = _cdp_http(
         base, "POST", f"/eval?target={urllib.parse.quote(target)}", expr, timeout=timeout
     )
@@ -1084,6 +1098,8 @@ def _cdp_new(base: str, url: str, timeout: float = 90) -> str:
 def _cdp_close(base: str, target: str | None) -> None:
     if not target:
         return
+    import urllib.parse
+
     try:
         _cdp_http(base, "GET", f"/close?target={urllib.parse.quote(target)}", timeout=10)
     except (RuntimeError, ValueError, OSError):
@@ -1091,6 +1107,8 @@ def _cdp_close(base: str, target: str | None) -> None:
 
 
 def _cdp_scroll(base: str, target: str, y: int = 3000) -> None:
+    import urllib.parse
+
     try:
         _cdp_http(
             base,
@@ -1103,6 +1121,8 @@ def _cdp_scroll(base: str, target: str, y: int = 3000) -> None:
 
 
 def _cdp_click_at(base: str, target: str, selector: str, timeout: float = 20) -> tuple[bool, str]:
+    import urllib.parse
+
     try:
         res = _cdp_http(
             base, "POST", f"/clickAt?target={urllib.parse.quote(target)}", selector, timeout=timeout
@@ -1169,6 +1189,11 @@ def _download_via_cdp(
       5) draw <img> to canvas -> toDataURL('image/png'), return base64, decode & write in Python
       6) validate magic/format/size/dimensions, compute sha256, write .meta.json
     """
+    import base64
+    import binascii
+    import hashlib
+    import time
+
     started = time.time()
     warnings: list[str] = []
 
@@ -1512,6 +1537,9 @@ def cmd_generate(args: argparse.Namespace) -> int:
         print(f"[dry-run] final_prompt ({len(final_prompt)} chars):")
         print(final_prompt)
         return 0
+
+    import hashlib
+    import time
 
     out_dir = pathlib.Path(args.out).expanduser().resolve()
     raw_name = args.name if args.name is not None else f"{args.template}.jpg"

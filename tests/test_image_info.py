@@ -114,6 +114,51 @@ class TestImageInfo(unittest.TestCase):
         self.assertEqual(info["width"], 320)
         self.assertEqual(info["height"], 200)
 
+    def test_sips_fallback_with_mocked_subprocess(self) -> None:
+        import subprocess
+
+        real_import = builtins.__import__
+
+        def _block_pil_import(name: str, *args: Any, **kwargs: Any) -> Any:
+            if name == "PIL" or name.startswith("PIL."):
+                raise ImportError("PIL disabled in test")
+            return real_import(name, *args, **kwargs)
+
+        fake_proc = subprocess.CompletedProcess(
+            args=["/usr/bin/sips"],
+            returncode=0,
+            stdout="  pixelWidth: 800\n  pixelHeight: 600\n",
+            stderr="",
+        )
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch("builtins.__import__", side_effect=_block_pil_import))
+            stack.enter_context(mock.patch("shutil.which", return_value="/usr/bin/sips"))
+            mock_run = stack.enter_context(mock.patch("subprocess.run", return_value=fake_proc))
+            tmp = stack.enter_context(tempfile.TemporaryDirectory())
+            webp_path = Path(tmp) / "sample.webp"
+            webp_path.write_bytes(_make_webp())
+
+            info = image_info(webp_path)
+            self.assertEqual(info["format"], "webp")
+            self.assertEqual(info["width"], 800)
+            self.assertEqual(info["height"], 600)
+            mock_run.assert_called_once()
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch("builtins.__import__", side_effect=_block_pil_import))
+            stack.enter_context(mock.patch("shutil.which", return_value="/usr/bin/sips"))
+            stack.enter_context(
+                mock.patch("subprocess.run", side_effect=subprocess.TimeoutExpired("sips", 20))
+            )
+            tmp = stack.enter_context(tempfile.TemporaryDirectory())
+            webp_path = Path(tmp) / "timeout.webp"
+            webp_path.write_bytes(_make_webp())
+
+            info = image_info(webp_path)
+            self.assertEqual(info["format"], "webp")
+            self.assertIsNone(info["width"])
+            self.assertIsNone(info["height"])
+
 
 if __name__ == "__main__":
     unittest.main()

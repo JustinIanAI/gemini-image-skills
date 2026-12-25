@@ -62,6 +62,7 @@ _as_list = _catalog._as_list
 resolve_template_and_subtemplate = _catalog.resolve_template_and_subtemplate
 image_info = _image_info_mod.image_info
 image_info_bytes = _image_info_mod.image_info_bytes
+sha256_file = _image_info_mod.sha256_file
 resolve_safe_output_path = _paths.resolve_safe_output_path
 ensure_safe_sidecar_path = _paths.ensure_safe_sidecar_path
 
@@ -72,6 +73,7 @@ DEFAULT_CDP_PROXY = os.environ.get("CDP_PROXY_URL", "http://localhost:3456")
 
 _image_info_bytes = image_info_bytes
 _image_info = image_info
+_sha256_file = sha256_file
 
 
 # ---------------------------------------------------------------------------
@@ -1560,6 +1562,7 @@ def cmd_generate(args: argparse.Namespace) -> int:
     download_ok = False
     download_method = "not-attempted"
     download_errors: list[str] = []
+    dmeta: dict[str, Any] = {}
     if conversation_id:
         ok_cdp, method_or_err, dmeta = _download_via_cdp(
             conversation_id,
@@ -1582,11 +1585,29 @@ def cmd_generate(args: argparse.Namespace) -> int:
         download_errors.append("未从 agx 响应提取到 conversationId，无法走 cdp-proxy 下载路径")
         print("[agx] 未提取到 conversationId，无法自动下载", file=sys.stderr)
 
-    info: dict[str, Any] = (
-        image_info(target)
-        if target.is_file()
-        else {"format": "unknown", "width": None, "height": None, "bytes": 0}
-    )
+    dmeta_bytes = dmeta.get("bytes")
+    if (
+        download_ok
+        and isinstance(dmeta.get("format"), str)
+        and dmeta["format"] in ("jpeg", "png", "webp")
+        and isinstance(dmeta_bytes, int)
+        and not isinstance(dmeta_bytes, bool)
+        and dmeta_bytes > 0
+        and "width" in dmeta
+        and "height" in dmeta
+    ):
+        info: dict[str, Any] = {
+            "format": dmeta["format"],
+            "width": dmeta.get("width"),
+            "height": dmeta.get("height"),
+            "bytes": dmeta_bytes,
+        }
+    else:
+        info = (
+            image_info(target)
+            if target.is_file()
+            else {"format": "unknown", "width": None, "height": None, "bytes": 0}
+        )
     ok = download_ok and info["format"] in ("jpeg", "png", "webp") and int(info["bytes"]) > 0
 
     meta = {
@@ -1613,8 +1634,11 @@ def cmd_generate(args: argparse.Namespace) -> int:
         ],
         "created_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
     }
-    if target.is_file():
-        meta["sha256"] = hashlib.sha256(target.read_bytes()).hexdigest()
+    dmeta_sha = dmeta.get("sha256") if download_ok else None
+    if isinstance(dmeta_sha, str) and dmeta_sha:
+        meta["sha256"] = dmeta_sha
+    elif target.is_file():
+        meta["sha256"] = sha256_file(target)
     sidecar = ensure_safe_sidecar_path(out_dir, target)
     sidecar.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
     print(json.dumps(meta, ensure_ascii=False, indent=2))

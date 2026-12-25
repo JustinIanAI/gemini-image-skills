@@ -121,6 +121,79 @@ class TestGptimgSecurity(unittest.TestCase):
             self.assertNotIn("\nINERT_INJECTED_DIRECTIVE:", instruction)
             self.assertTrue((out_dir / "safe_apple.jpg.meta.json").is_file())
 
+    def test_cmd_generate_uses_bounded_reads_and_streaming_sha256(self) -> None:
+        import argparse
+        import contextlib
+        import hashlib
+        import importlib.util
+        import io
+        from unittest import mock
+
+        spec = importlib.util.spec_from_file_location("gptimg_test_mod", GPT_SCRIPT)
+        assert spec is not None and spec.loader is not None
+        gptimg = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(gptimg)
+
+        ihdr = struct.pack(">IIBBBBB", 640, 480, 8, 2, 0, 0, 0)
+        png_bytes = (
+            b"\x89PNG\r\n\x1a\n"
+            + struct.pack(">I", 13)
+            + b"IHDR"
+            + ihdr
+            + b"\x00\x00\x00\x00"
+            + (b"\x5a" * (300 * 1024))
+        )
+        expected_sha = hashlib.sha256(png_bytes).hexdigest()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            target = out_dir / "stream_test.png"
+
+            def _fake_run(*args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+                target.write_bytes(png_bytes)
+                return subprocess.CompletedProcess(args=[], returncode=0, stdout="ok\n", stderr="")
+
+            ns = argparse.Namespace(
+                repo=str(REPO_ROOT / "data"),
+                template="realistic-photography",
+                subtemplate=None,
+                prompt="a red apple",
+                prompt_file=None,
+                name="stream_test.png",
+                out=str(out_dir),
+                model=gptimg.DEFAULT_MODEL,
+                mode="auto",
+                print_timeout="8m",
+                timeout=30,
+            )
+            stdout_buf = io.StringIO()
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(
+                    mock.patch.object(gptimg.shutil, "which", return_value=sys.executable)
+                )
+                stack.enter_context(
+                    mock.patch.object(gptimg.subprocess, "run", side_effect=_fake_run)
+                )
+                stack.enter_context(
+                    mock.patch.object(
+                        Path,
+                        "read_bytes",
+                        side_effect=AssertionError("Path.read_bytes must not be called"),
+                    )
+                )
+                stack.enter_context(mock.patch("sys.stdout", stdout_buf))
+                rc = gptimg.cmd_generate(ns)
+
+            self.assertEqual(rc, 0)
+            meta = json.loads((out_dir / "stream_test.png.meta.json").read_text(encoding="utf-8"))
+            self.assertTrue(meta["ok"])
+            self.assertEqual(
+                meta["image"],
+                {"format": "png", "width": 640, "height": 480, "bytes": len(png_bytes)},
+            )
+            self.assertEqual(meta["sha256"], expected_sha)
+
 
 if __name__ == "__main__":
     unittest.main()

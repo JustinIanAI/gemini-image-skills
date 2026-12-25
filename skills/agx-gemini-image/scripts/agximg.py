@@ -830,8 +830,8 @@ def cmd_show(args: argparse.Namespace) -> int:
         out = dict(data)
         if out["subtemplate"]["text"] and args.max_chars > 0:
             out["subtemplate"]["text"] = out["subtemplate"]["text"][: args.max_chars]
-        for c in out["cases"]:
-            c["prompt"] = c["prompt"][: args.max_chars]
+        for row in out["cases"]:
+            row["prompt"] = row["prompt"][: args.max_chars]
         print(json.dumps(out, ensure_ascii=False, indent=2))
         return 0
 

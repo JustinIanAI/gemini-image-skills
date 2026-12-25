@@ -27,6 +27,9 @@ def repo_root(args: argparse.Namespace) -> Path:
 
 
 EXAMPLE_CASE_FIELDS: tuple[str, ...] = ("id", "title", "imageAlt", "sourceLabel", "prompt")
+# Tolerate small checkout/copy timestamp skew (e.g., git checkout writes style-library.json
+# milliseconds after example-cases.json in alphabetical order).
+EXAMPLE_CASES_MTIME_TOLERANCE_NS: int = 2_000_000_000
 
 
 def load_templates(repo: Path) -> dict[str, Any]:
@@ -56,7 +59,10 @@ def load_example_cases(repo: Path) -> list[dict[str, Any]]:
             stale = False
             for dep_name in ("cases.json", "style-library.json"):
                 dep_path = repo / dep_name
-                if dep_path.is_file() and index_mtime < dep_path.stat().st_mtime_ns:
+                if (
+                    dep_path.is_file()
+                    and dep_path.stat().st_mtime_ns - index_mtime > EXAMPLE_CASES_MTIME_TOLERANCE_NS
+                ):
                     stale = True
                     break
             if not stale:

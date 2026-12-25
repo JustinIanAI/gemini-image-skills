@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -267,39 +268,37 @@ class TestLazyCasesLoading(unittest.TestCase):
                     )
 
     def test_example_cases_index_matches_cases_fallback_byte_for_byte(self) -> None:
-        with (
-            tempfile.TemporaryDirectory() as tmp_with,
-            tempfile.TemporaryDirectory() as tmp_without,
-        ):
-            repo_with = self._copy_repo_tree(
-                tmp_with, include_cases=True, include_example_cases=True
-            )
-            # Ensure example-cases.json is strictly newer than cases.json and corrupt cases.json
-            # in repo_with to prove the index is actually used instead of cases.json.
-            (repo_with / "cases.json").write_text("{UNREADABLE_IF_USED", encoding="utf-8")
-            now_ns = (repo_with / "cases.json").stat().st_mtime_ns + 5_000_000_000
-            os.utime(repo_with / "example-cases.json", ns=(now_ns, now_ns))
+        with tempfile.TemporaryDirectory() as tmp_with:
+            with tempfile.TemporaryDirectory() as tmp_without:
+                repo_with = self._copy_repo_tree(
+                    tmp_with, include_cases=True, include_example_cases=True
+                )
+                # Ensure example-cases.json is strictly newer than cases.json and corrupt cases.json
+                # in repo_with to prove the index is actually used instead of cases.json.
+                (repo_with / "cases.json").write_text("{UNREADABLE_IF_USED", encoding="utf-8")
+                now_ns = (repo_with / "cases.json").stat().st_mtime_ns + 5_000_000_000
+                os.utime(repo_with / "example-cases.json", ns=(now_ns, now_ns))
 
-            repo_without = self._copy_repo_tree(
-                tmp_without, include_cases=True, include_example_cases=False
-            )
+                repo_without = self._copy_repo_tree(
+                    tmp_without, include_cases=True, include_example_cases=False
+                )
 
-            cases_to_compare = [
-                (self.AGX, ["recommend", "生成一张城市生态系统图谱信息图"]),
-                (self.AGX, ["recommend", "生成一张城市生态系统图谱信息图", "--json"]),
-                (self.AGX, ["search", "海报 字体"]),
-                (self.AGX, ["search", "海报 字体", "--json"]),
-                (self.AGX, ["show", "infographic-engine"]),
-                (self.AGX, ["show", "infographic-engine", "--json"]),
-                (self.GPT, ["show", "poster-layout-system"]),
-            ]
-            for script, cli_args in cases_to_compare:
-                with self.subTest(script=Path(script).name, args=cli_args):
-                    proc_with = self._run_cli(script, "--repo", str(repo_with), *cli_args)
-                    proc_without = self._run_cli(script, "--repo", str(repo_without), *cli_args)
-                    self.assertEqual(proc_with.returncode, 0, proc_with.stderr)
-                    self.assertEqual(proc_without.returncode, 0, proc_without.stderr)
-                    self.assertEqual(proc_with.stdout, proc_without.stdout)
+                cases_to_compare = [
+                    (self.AGX, ["recommend", "生成一张城市生态系统图谱信息图"]),
+                    (self.AGX, ["recommend", "生成一张城市生态系统图谱信息图", "--json"]),
+                    (self.AGX, ["search", "海报 字体"]),
+                    (self.AGX, ["search", "海报 字体", "--json"]),
+                    (self.AGX, ["show", "infographic-engine"]),
+                    (self.AGX, ["show", "infographic-engine", "--json"]),
+                    (self.GPT, ["show", "poster-layout-system"]),
+                ]
+                for script, cli_args in cases_to_compare:
+                    with self.subTest(script=Path(script).name, args=cli_args):
+                        proc_with = self._run_cli(script, "--repo", str(repo_with), *cli_args)
+                        proc_without = self._run_cli(script, "--repo", str(repo_without), *cli_args)
+                        self.assertEqual(proc_with.returncode, 0, proc_with.stderr)
+                        self.assertEqual(proc_without.returncode, 0, proc_without.stderr)
+                        self.assertEqual(proc_with.stdout, proc_without.stdout)
 
     def test_load_example_cases_fallback_on_stale_or_malformed_index(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -308,17 +307,28 @@ class TestLazyCasesLoading(unittest.TestCase):
             cases_path = data_dir / "cases.json"
             style_path = data_dir / "style-library.json"
 
+            # Anchor synthetic timestamps in the past so write_example_cases_index() at the end
+            # naturally writes a newer mtime than both dependencies even on a fresh checkout.
+            base_ns = time.time_ns() - 60_000_000_000
+            os.utime(cases_path, ns=(base_ns, base_ns))
+            os.utime(style_path, ns=(base_ns, base_ns))
+
             # Fresh index returns 34 cases.
-            fresh_ns = max(cases_path.stat().st_mtime_ns, style_path.stat().st_mtime_ns) + 1_000_000
+            fresh_ns = base_ns + 1_000_000
             os.utime(index_path, ns=(fresh_ns, fresh_ns))
             self.assertEqual(len(load_example_cases(data_dir)), 34)
 
-            # Newer cases.json triggers fallback to full cases.json (546 cases).
+            # Small checkout-order mtime skew (style-library.json 50ms newer) still uses slim index.
+            skew_ns = fresh_ns + 50_000_000
+            os.utime(style_path, ns=(skew_ns, skew_ns))
+            self.assertEqual(len(load_example_cases(data_dir)), 34)
+
+            # Significantly newer cases.json triggers fallback to full cases.json (546 cases).
             newer_ns = fresh_ns + 5_000_000_000
             os.utime(cases_path, ns=(newer_ns, newer_ns))
             self.assertGreater(len(load_example_cases(data_dir)), 500)
 
-            # Restore fresh index, then make style-library.json newer -> triggers fallback.
+            # Restore fresh index, then make style-library.json significantly newer -> fallback.
             restored_ns = newer_ns + 5_000_000_000
             os.utime(index_path, ns=(restored_ns, restored_ns))
             self.assertEqual(len(load_example_cases(data_dir)), 34)

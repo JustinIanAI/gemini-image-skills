@@ -27,6 +27,7 @@ import argparse
 import base64
 import binascii
 import hashlib
+import http.client
 import importlib
 import ipaddress
 import json
@@ -36,9 +37,7 @@ import pathlib
 import re
 import sys
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -885,37 +884,113 @@ _CONV_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,128}$")
 _CONV_URL_PATH_RE = re.compile(r"^/app/((?:c_)?[A-Za-z0-9_-]{4,128})/?$")
 
 
-class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Block all 3xx HTTP redirects to prevent SSRF via redirect."""
+_RETRYABLE_KEEPALIVE_ERRORS = (
+    http.client.RemoteDisconnected,
+    http.client.BadStatusLine,
+    http.client.CannotSendRequest,
+    http.client.ResponseNotReady,
+    ConnectionResetError,
+    BrokenPipeError,
+    ConnectionAbortedError,
+)
 
-    def redirect_request(
+
+class _CdpHttpSession:
+    """Lightweight stdlib HTTP keep-alive session for cdp-proxy.
+
+    Reuses a single HTTPConnection (or HTTPSConnection) across requests, sends
+    raw UTF-8 bodies without URL-encoding, blocks 3xx redirects, and reconnects
+    once automatically when a reused keep-alive socket has been closed by the
+    peer.
+    """
+
+    def __init__(self, base: str) -> None:
+        self.origin = _validate_cdp_proxy_url(base)
+        parsed = urllib.parse.urlsplit(self.origin)
+        self.scheme = parsed.scheme
+        self.host = parsed.hostname or "localhost"
+        self.port = parsed.port
+        self._conn: http.client.HTTPConnection | None = None
+
+    def __enter__(self) -> _CdpHttpSession:
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        self.close()
+
+    def _get_conn(self, timeout: float) -> tuple[http.client.HTTPConnection, bool]:
+        if self._conn is None:
+            if self.scheme == "https":
+                self._conn = http.client.HTTPSConnection(self.host, self.port, timeout=timeout)
+            else:
+                self._conn = http.client.HTTPConnection(self.host, self.port, timeout=timeout)
+            return self._conn, False
+        self._conn.timeout = timeout
+        if self._conn.sock is not None:
+            self._conn.sock.settimeout(timeout)
+        return self._conn, True
+
+    def close(self) -> None:
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except OSError:
+                pass
+            self._conn = None
+
+    def request(
         self,
-        req: urllib.request.Request,
-        fp: Any,
-        code: int,
-        msg: str,
-        headers: Any,
-        newurl: str,
-    ) -> urllib.request.Request | None:
-        raise urllib.error.HTTPError(
-            req.full_url,
-            code,
-            f"HTTP redirect blocked ({msg})",
-            headers,
-            fp,
-        )
+        method: str,
+        path: str,
+        data: str | None = None,
+        timeout: float = 60,
+    ) -> Any:
+        if not path.startswith("/"):
+            raise ValueError(f"无效 cdp-proxy 请求路径: {path!r}")
+        body = data.encode("utf-8") if data is not None else None
+        headers = {"Connection": "keep-alive"}
+        endpoint = path.split("?", 1)[0]
 
+        for attempt in range(2):
+            conn, reused = self._get_conn(timeout)
+            try:
+                conn.request(method, path, body=body, headers=headers)
+                resp = conn.getresponse()
+            except _RETRYABLE_KEEPALIVE_ERRORS as e:
+                self.close()
+                if reused and attempt == 0:
+                    continue
+                raise RuntimeError(f"无法连接 cdp-proxy ({self.origin}): {e}") from e
+            except (OSError, http.client.HTTPException) as e:
+                self.close()
+                raise RuntimeError(f"无法连接 cdp-proxy ({self.origin}): {e}") from e
 
-def _build_cdp_opener() -> urllib.request.OpenerDirector:
-    opener = urllib.request.OpenerDirector()
-    opener.add_handler(urllib.request.HTTPHandler())
-    opener.add_handler(_NoRedirectHandler())
-    opener.add_handler(urllib.request.HTTPErrorProcessor())
-    opener.add_handler(urllib.request.HTTPDefaultErrorHandler())
-    return opener
+            try:
+                raw_bytes = resp.read()
+            except (OSError, http.client.HTTPException) as e:
+                self.close()
+                raise RuntimeError(f"无法连接 cdp-proxy ({self.origin}): {e}") from e
 
+            status = resp.status
+            reason = resp.reason
+            if resp.will_close:
+                self.close()
 
-_CDP_OPENER = _build_cdp_opener()
+            if 300 <= status < 400:
+                self.close()
+                raise RuntimeError(
+                    f"cdp-proxy {method} {endpoint} -> HTTP {status} "
+                    f"(HTTP redirect blocked ({reason}))"
+                )
+            if status >= 400:
+                raise RuntimeError(f"cdp-proxy {method} {endpoint} -> HTTP {status} ({reason})")
+
+            try:
+                return json.loads(raw_bytes)
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                return raw_bytes.decode("utf-8", "replace")
+
+        raise RuntimeError(f"无法连接 cdp-proxy ({self.origin}): connection retry exhausted")
 
 
 def _validate_cdp_proxy_url(raw: str) -> str:
@@ -992,37 +1067,27 @@ def _conversation_url(conversation_id: str) -> str:
 
 
 def _cdp_http(
-    base: str, method: str, path: str, data: str | None = None, timeout: float = 60
+    base: str,
+    method: str,
+    path: str,
+    data: str | None = None,
+    timeout: float = 60,
+    session: _CdpHttpSession | None = None,
 ) -> Any:
     """Raw HTTP call to cdp-proxy.
 
     IMPORTANT: /eval and /clickAt read the POST body as raw JS/CSS selector.
     Do NOT URL-encode it (spaces/parentheses would break JS evaluation).
     """
-    origin = _validate_cdp_proxy_url(base)
-    if not path.startswith("/"):
-        raise ValueError(f"无效 cdp-proxy 请求路径: {path!r}")
-    url = origin + path
-    body = data.encode("utf-8") if data is not None else None
-    req = urllib.request.Request(url, data=body, method=method)
-    try:
-        with _CDP_OPENER.open(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8", "replace")
-    except urllib.error.HTTPError as e:
-        raise RuntimeError(
-            f"cdp-proxy {method} {path.split('?')[0]} -> HTTP {e.code} ({e.reason})"
-        ) from e
-    except urllib.error.URLError as e:
-        raise RuntimeError(f"无法连接 cdp-proxy ({origin}): {e.reason}") from e
-    try:
-        return json.loads(raw)
-    except json.JSONDecodeError:
-        return raw
+    if session is not None:
+        return session.request(method, path, data=data, timeout=timeout)
+    with _CdpHttpSession(base) as one_shot:
+        return one_shot.request(method, path, data=data, timeout=timeout)
 
 
-def _cdp_health(base: str) -> tuple[bool, str]:
+def _cdp_health(base: str, session: _CdpHttpSession | None = None) -> tuple[bool, str]:
     try:
-        h = _cdp_http(base, "GET", "/health", timeout=3)
+        h = _cdp_http(base, "GET", "/health", timeout=3, session=session)
     except (RuntimeError, ValueError, OSError) as e:
         return False, str(e)
     if isinstance(h, dict) and h.get("status") == "ok":
@@ -1055,57 +1120,106 @@ def _cdp_hint(base: str) -> str:
     )
 
 
-def _cdp_eval(base: str, target: str, expr: str, timeout: float = 30) -> Any:
+def _cdp_eval(
+    base: str,
+    target: str,
+    expr: str,
+    timeout: float = 30,
+    session: _CdpHttpSession | None = None,
+) -> Any:
     res = _cdp_http(
-        base, "POST", f"/eval?target={urllib.parse.quote(target)}", expr, timeout=timeout
+        base,
+        "POST",
+        f"/eval?target={urllib.parse.quote(target)}",
+        expr,
+        timeout=timeout,
+        session=session,
     )
     if isinstance(res, dict):
         if "value" in res:
-            return res["value"]
+            return res.pop("value")
         if "error" in res:
             raise RuntimeError(f"eval 失败: {res['error']}")
     raise RuntimeError(f"eval 返回异常: {str(res)[:200]}")
 
 
-def _cdp_eval_json(base: str, target: str, expr: str, timeout: float = 30) -> Any:
-    value = _cdp_eval(base, target, expr, timeout=timeout)
+def _cdp_eval_json(
+    base: str,
+    target: str,
+    expr: str,
+    timeout: float = 30,
+    session: _CdpHttpSession | None = None,
+) -> Any:
+    value = _cdp_eval(base, target, expr, timeout=timeout, session=session)
     if isinstance(value, str):
         return json.loads(value)
     return value
 
 
-def _cdp_new(base: str, url: str, timeout: float = 90) -> str:
-    res = _cdp_http(base, "POST", "/new", url, timeout=timeout)
+def _cdp_new(
+    base: str,
+    url: str,
+    timeout: float = 90,
+    session: _CdpHttpSession | None = None,
+) -> str:
+    res = _cdp_http(base, "POST", "/new", url, timeout=timeout, session=session)
     if not isinstance(res, dict) or not res.get("targetId"):
         raise RuntimeError(f"/new 返回异常: {res}")
     return str(res["targetId"])
 
 
-def _cdp_close(base: str, target: str | None) -> None:
+def _cdp_close(
+    base: str,
+    target: str | None,
+    session: _CdpHttpSession | None = None,
+) -> None:
     if not target:
         return
     try:
-        _cdp_http(base, "GET", f"/close?target={urllib.parse.quote(target)}", timeout=10)
+        _cdp_http(
+            base,
+            "GET",
+            f"/close?target={urllib.parse.quote(target)}",
+            timeout=10,
+            session=session,
+        )
     except (RuntimeError, ValueError, OSError):
         return
 
 
-def _cdp_scroll(base: str, target: str, y: int = 3000) -> None:
+def _cdp_scroll(
+    base: str,
+    target: str,
+    y: int = 3000,
+    session: _CdpHttpSession | None = None,
+) -> None:
     try:
         _cdp_http(
             base,
             "GET",
             f"/scroll?target={urllib.parse.quote(target)}&y={y}&direction=down",
             timeout=10,
+            session=session,
         )
     except (RuntimeError, ValueError, OSError):
         return
 
 
-def _cdp_click_at(base: str, target: str, selector: str, timeout: float = 20) -> tuple[bool, str]:
+def _cdp_click_at(
+    base: str,
+    target: str,
+    selector: str,
+    timeout: float = 20,
+    session: _CdpHttpSession | None = None,
+) -> tuple[bool, str]:
     try:
         res = _cdp_http(
-            base, "POST", f"/clickAt?target={urllib.parse.quote(target)}", selector, timeout=timeout
+            base,
+            "POST",
+            f"/clickAt?target={urllib.parse.quote(target)}",
+            selector,
+            timeout=timeout,
+            session=session,
         )
         if isinstance(res, dict) and (res.get("clicked") or not res.get("error")):
             return True, json.dumps(res, ensure_ascii=False)[:200]
@@ -1133,6 +1247,51 @@ _CONV_IMG_STATE_JS = (
     "})()"
 )
 
+
+def _build_fetch_blob_js(blob_url: str) -> str:
+    """Build async JS that fetches a same-origin blob: URL and resolves to a raw data URL."""
+    url_lit = json.dumps(blob_url)
+    return (
+        "(async () => {"
+        " try {"
+        f"   const res = await fetch({url_lit});"
+        "   if (!res.ok) return 'ERR:http-' + res.status;"
+        "   const blob = await res.blob();"
+        "   if (!blob || !blob.size) return 'ERR:empty-blob';"
+        "   return await new Promise((resolve, reject) => {"
+        "     const r = new FileReader();"
+        "     r.onload = () => resolve("
+        "       typeof r.result === 'string' ? r.result : 'ERR:non-string-result'"
+        "     );"
+        "     r.onerror = () => reject(r.error || new Error('filereader-error'));"
+        "     r.readAsDataURL(blob);"
+        "   });"
+        " } catch (e) {"
+        "   return 'ERR:' + (e && e.message ? e.message : String(e));"
+        " }"
+        "})()"
+    )
+
+
+_EXTRACT_IN_TAB_CANVAS_JS = (
+    "(() => {"
+    " try {"
+    "   const list = [...document.querySelectorAll('img.image')];"
+    "   const i = list.find(x => x.naturalWidth > 0 && (x.src || '').startsWith('blob:'))"
+    "     || list.find(x => x.naturalWidth > 0) || list[0];"
+    "   if (!i) return 'ERR:no-img';"
+    "   if (!i.complete || i.naturalWidth <= 0) return 'ERR:not-loaded-' + i.naturalWidth;"
+    "   const c = document.createElement('canvas');"
+    "   c.width = i.naturalWidth; c.height = i.naturalHeight;"
+    "   const ctx = c.getContext('2d');"
+    "   ctx.drawImage(i, 0, 0);"
+    "   return c.toDataURL('image/png');"
+    " } catch (e) {"
+    "   return 'ERR:' + (e && e.message ? e.message : String(e));"
+    " }"
+    "})()"
+)
+
 _EXTRACT_CANVAS_JS = (
     "(() => {"
     " const i = document.images[0] || document.querySelector('img');"
@@ -1151,6 +1310,59 @@ _EXTRACT_CANVAS_JS = (
 )
 
 
+def _decode_data_url_image(
+    value_holder: list[Any],
+) -> tuple[bytes | None, dict[str, Any] | None, str | None]:
+    """Decode a raw data URL string (popped from value_holder) and validate PNG/JPEG bytes.
+
+    Accepting a single-element list allows releasing the large base64 data URL
+    string before base64 decoding allocates the binary image buffer, keeping
+    Python peak heap amplification well below 4x.
+    """
+    value = value_holder.pop() if value_holder else None
+    if not isinstance(value, str):
+        return None, None, f"non-string response ({type(value).__name__})"
+    if not value:
+        return None, None, "empty response"
+    if value.startswith("ERR:"):
+        return None, None, value[:200]
+    comma = value.find(",")
+    if not value.startswith("data:") or comma < 0:
+        return None, None, f"invalid data URL prefix ({value[:64]!r})"
+    header = value[:comma].lower()
+    if ";base64" not in header:
+        return None, None, f"data URL is not base64-encoded ({header[:64]!r})"
+
+    b64_str = value[comma + 1 :]
+    del value
+    try:
+        b64_bytes = b64_str.encode("ascii")
+    except UnicodeEncodeError as e:
+        del b64_str
+        return None, None, f"non-ASCII base64 payload: {e}"
+    del b64_str
+
+    try:
+        raw = base64.b64decode(b64_bytes, validate=True)
+    except (binascii.Error, ValueError) as e:
+        del b64_bytes
+        return None, None, f"base64 decode failed: {e}"
+    del b64_bytes
+
+    if not raw:
+        return None, None, "decoded image bytes are empty"
+    info = _image_info_bytes(raw)
+    if info["format"] not in ("png", "jpeg"):
+        return (
+            None,
+            None,
+            f"unsupported format {info['format']!r} (head={raw[:8].hex()})",
+        )
+    if not info["width"] or not info["height"]:
+        return None, None, "unable to parse image dimensions"
+    return raw, info, None
+
+
 def _download_via_cdp(
     conversation_id: str,
     target_path: pathlib.Path,
@@ -1165,9 +1377,11 @@ def _download_via_cdp(
       2) scroll to trigger lazy load; clickAt the image button (real mouse gesture)
          to open/activate the image when <img> src is empty or naturalWidth == 0
       3) eval img.image: require blob:https://gemini.google.com/<uuid> and naturalWidth > 0
-      4) open the blob URL in a NEW tab immediately (blob is session-scoped memory ref)
-      5) draw <img> to canvas -> toDataURL('image/png'), return base64, decode & write in Python
-      6) validate magic/format/size/dimensions, compute sha256, write .meta.json
+      4) primary path: fetch(blobUrl) + FileReader.readAsDataURL inside conv_tid (single tab,
+         single JSON parse, no canvas PNG re-encoding)
+      5) fallback 1: in-tab <canvas> extraction on img.image in conv_tid (no JSON.stringify)
+      6) fallback 2: legacy second-tab canvas extraction via _cdp_new(blob_url)
+      7) validate magic/format/size/dimensions, compute sha256, write .meta.json
     """
     started = time.time()
     warnings: list[str] = []
@@ -1182,7 +1396,7 @@ def _download_via_cdp(
             {
                 "ok": False,
                 "conversation_id": conversation_id,
-                "download_method": "cdp-proxy-blob-canvas",
+                "download_method": "cdp-proxy-blob-fetch",
                 "elapsed_seconds": round(time.time() - started, 1),
             },
         )
@@ -1195,7 +1409,7 @@ def _download_via_cdp(
             {
                 "ok": False,
                 "conversation_id": conversation_id,
-                "download_method": "cdp-proxy-blob-canvas",
+                "download_method": "cdp-proxy-blob-fetch",
             },
         )
     conv_url = _conversation_url(conv_norm)
@@ -1204,27 +1418,28 @@ def _download_via_cdp(
         if verbose:
             print(f"[cdp-download] {msg}", file=sys.stderr)
 
-    ok_health, health_msg = _cdp_health(base)
-    if not ok_health:
-        return (
-            False,
-            f"{health_msg}\n{_cdp_hint(base)}",
-            {
-                "ok": False,
-                "conversation_id": conversation_id,
-                "download_method": "cdp-proxy-blob-canvas",
-                "elapsed_seconds": round(time.time() - started, 1),
-            },
-        )
-
+    session = _CdpHttpSession(base)
     conv_tid: str | None = None
     blob_tid: str | None = None
     blob_url = ""
     img_state: dict[str, Any] = {}
     click_log: list[dict[str, Any]] = []
     try:
+        ok_health, health_msg = _cdp_health(base, session=session)
+        if not ok_health:
+            return (
+                False,
+                f"{health_msg}\n{_cdp_hint(base)}",
+                {
+                    "ok": False,
+                    "conversation_id": conversation_id,
+                    "download_method": "cdp-proxy-blob-fetch",
+                    "elapsed_seconds": round(time.time() - started, 1),
+                },
+            )
+
         log(f"opening conversation {conv_url}")
-        conv_tid = _cdp_new(base, conv_url, timeout=max(30, min(timeout, 90)))
+        conv_tid = _cdp_new(base, conv_url, timeout=max(30, min(timeout, 90)), session=session)
         deadline = time.time() + max(10, timeout)
         last_scroll = 0.0
         last_click = 0.0
@@ -1232,7 +1447,9 @@ def _download_via_cdp(
 
         while time.time() < deadline:
             try:
-                img_state = _cdp_eval_json(base, conv_tid, _CONV_IMG_STATE_JS, timeout=20)
+                img_state = _cdp_eval_json(
+                    base, conv_tid, _CONV_IMG_STATE_JS, timeout=20, session=session
+                )
             except (RuntimeError, ValueError, OSError, json.JSONDecodeError) as e:
                 img_state = {"error": str(e)}
             log(f"state: {json.dumps(img_state, ensure_ascii=False)[:240]}")
@@ -1244,7 +1461,7 @@ def _download_via_cdp(
             # Scroll to trigger lazy loading periodically.
             now = time.time()
             if now - last_scroll > 2.5:
-                _cdp_scroll(base, conv_tid, 3000)
+                _cdp_scroll(base, conv_tid, 3000, session=session)
                 last_scroll = now
 
             # If the image element exists but is lazy/empty, click its real button
@@ -1253,7 +1470,7 @@ def _download_via_cdp(
             if has_img_el and (not clicked_any or now - last_click > 5.0):
                 clicked = False
                 for sel in ("button:has(img.image)", "button.image-button", "img.image"):
-                    ok_click, click_detail = _cdp_click_at(base, conv_tid, sel)
+                    ok_click, click_detail = _cdp_click_at(base, conv_tid, sel, session=session)
                     click_log.append({"selector": sel, "ok": ok_click, "detail": click_detail})
                     if ok_click:
                         clicked = True
@@ -1281,7 +1498,7 @@ def _download_via_cdp(
                 {
                     "ok": False,
                     "conversation_id": conversation_id,
-                    "download_method": "cdp-proxy-blob-canvas",
+                    "download_method": "cdp-proxy-blob-fetch",
                     "blob_url": src,
                     "last_state": img_state,
                     "click_log": click_log,
@@ -1289,101 +1506,160 @@ def _download_via_cdp(
                 },
             )
         blob_url = src
-        log(f"blob url acquired: {blob_url} ({w}x{h}); opening new tab for canvas extraction")
+        log(f"blob url acquired: {blob_url} ({w}x{h}); fetching blob directly in conversation tab")
 
-        # Blob URLs are session-scoped memory refs: open a new tab and extract immediately.
-        blob_tid = _cdp_new(base, blob_url, timeout=60)
-        extract: dict[str, Any] = {"error": "no-attempt"}
-        for attempt in range(6):
-            try:
-                extract = _cdp_eval_json(base, blob_tid, _EXTRACT_CANVAS_JS, timeout=90)
-            except (RuntimeError, ValueError, OSError, json.JSONDecodeError) as e:
-                extract = {"error": str(e)}
-                # One retry on transient tab-not-ready / evaluation errors.
-            if isinstance(extract, dict) and extract.get("base64"):
-                break
-            log(f"canvas extract attempt {attempt + 1} not ready: {str(extract)[:160]}")
-            time.sleep(1.0)
+        raw: bytes | None = None
+        info: dict[str, Any] | None = None
+        canvas_w: int | None = None
+        canvas_h: int | None = None
+        download_method = "cdp-proxy-blob-fetch"
 
-        if not isinstance(extract, dict) or not extract.get("base64"):
-            return (
-                False,
-                (
-                    "blob URL 已打开但 canvas 提取失败（blob 可能已过期/页面未加载完成）。"
-                    f"提取状态: {str(extract)[:300]}。blob URL 是会话级内存引用，"
-                    "必须在打开新 tab 后立刻提取；请重新运行 download（不要跨会话复用旧 blob URL）。"
-                ),
-                {
-                    "ok": False,
-                    "conversation_id": conversation_id,
-                    "download_method": "cdp-proxy-blob-canvas",
-                    "blob_url": blob_url,
-                    "extract_state": {
-                        k: (v if k != "base64" else f"<{len(v)} chars>") for k, v in extract.items()
-                    }
-                    if isinstance(extract, dict)
-                    else extract,
-                    "elapsed_seconds": round(time.time() - started, 1),
-                },
-            )
-
-        b64 = extract.get("base64") or ""
+        # 1) Primary path: fetch(blobUrl) + FileReader.readAsDataURL inside conv_tid.
+        fetch_err: str | None = None
         try:
-            raw = base64.b64decode(b64, validate=True)
-        except (binascii.Error, ValueError) as e:
-            return (
-                False,
-                (f"canvas base64 解码失败: {e}；blob URL 可能已失效，请重新运行 download。"),
-                {
-                    "ok": False,
-                    "conversation_id": conversation_id,
-                    "download_method": "cdp-proxy-blob-canvas",
-                    "blob_url": blob_url,
-                    "elapsed_seconds": round(time.time() - started, 1),
-                },
-            )
+            fetch_holder = [
+                _cdp_eval(
+                    base,
+                    conv_tid,
+                    _build_fetch_blob_js(blob_url),
+                    timeout=90,
+                    session=session,
+                )
+            ]
+            raw, info, fetch_err = _decode_data_url_image(fetch_holder)
+        except (RuntimeError, ValueError, OSError) as e:
+            fetch_err = str(e)
 
-        if not raw:
-            return (
-                False,
-                "提取到的图片字节为空；请重新运行 download。",
-                {
-                    "ok": False,
-                    "conversation_id": conversation_id,
-                    "download_method": "cdp-proxy-blob-canvas",
-                },
-            )
+        # 2) Fallback 1: in-tab <canvas> extraction on img.image without JSON.stringify.
+        intab_err: str | None = None
+        if raw is None or info is None:
+            warnings.append(f"direct blob fetch fallback to in-tab canvas: {fetch_err}")
+            log(f"direct blob fetch failed ({fetch_err}); trying in-tab canvas fallback")
+            try:
+                canvas_holder = [
+                    _cdp_eval(
+                        base,
+                        conv_tid,
+                        _EXTRACT_IN_TAB_CANVAS_JS,
+                        timeout=90,
+                        session=session,
+                    )
+                ]
+                raw, info, intab_err = _decode_data_url_image(canvas_holder)
+                if raw is not None and info is not None:
+                    download_method = "cdp-proxy-blob-canvas"
+                    canvas_w = w or int(info["width"])
+                    canvas_h = h or int(info["height"])
+            except (RuntimeError, ValueError, OSError) as e:
+                intab_err = str(e)
 
-        info = image_info_bytes(raw)
-        if info["format"] not in ("png", "jpeg"):
-            return (
-                False,
-                (
-                    f"提取结果魔数不是 PNG/JPEG（format={info['format']}, head={raw[:8].hex()}）；"
-                    "blob URL 可能已过期，请重新运行 download。"
-                ),
-                {
-                    "ok": False,
-                    "conversation_id": conversation_id,
-                    "download_method": "cdp-proxy-blob-canvas",
-                    "blob_url": blob_url,
-                    "elapsed_seconds": round(time.time() - started, 1),
-                },
-            )
-        if not info["width"] or not info["height"]:
-            return (
-                False,
-                "无法解析提取图片的宽高；请重新运行 download。",
-                {
-                    "ok": False,
-                    "conversation_id": conversation_id,
-                    "download_method": "cdp-proxy-blob-canvas",
-                    "blob_url": blob_url,
-                },
-            )
+        # 3) Fallback 2: legacy second-tab canvas extraction via _cdp_new(blob_url).
+        if raw is None or info is None:
+            warnings.append(f"in-tab canvas fallback to second-tab canvas: {intab_err}")
+            log(f"in-tab canvas failed ({intab_err}); opening new tab for legacy canvas fallback")
+            blob_tid = _cdp_new(base, blob_url, timeout=60, session=session)
+            extract: dict[str, Any] = {"error": "no-attempt"}
+            for attempt in range(6):
+                try:
+                    extract = _cdp_eval_json(
+                        base, blob_tid, _EXTRACT_CANVAS_JS, timeout=90, session=session
+                    )
+                except (RuntimeError, ValueError, OSError, json.JSONDecodeError) as e:
+                    extract = {"error": str(e)}
+                if isinstance(extract, dict) and extract.get("base64"):
+                    break
+                log(f"canvas extract attempt {attempt + 1} not ready: {str(extract)[:160]}")
+                time.sleep(1.0)
 
-        canvas_w = int(extract.get("width") or 0)
-        canvas_h = int(extract.get("height") or 0)
+            if not isinstance(extract, dict) or not extract.get("base64"):
+                return (
+                    False,
+                    (
+                        "blob URL 已打开但 canvas 提取失败（blob 可能已过期/页面未加载完成）。"
+                        f"提取状态: {str(extract)[:300]}。blob URL 是会话级内存引用，"
+                        "必须在打开新 tab 后立刻提取；请重新运行 download（不要跨会话复用旧 blob URL）。"
+                    ),
+                    {
+                        "ok": False,
+                        "conversation_id": conversation_id,
+                        "download_method": "cdp-proxy-blob-canvas",
+                        "blob_url": blob_url,
+                        "warnings": warnings,
+                        "extract_state": {
+                            k: (v if k != "base64" else f"<{len(v)} chars>")
+                            for k, v in extract.items()
+                        }
+                        if isinstance(extract, dict)
+                        else extract,
+                        "elapsed_seconds": round(time.time() - started, 1),
+                    },
+                )
+
+            b64 = extract.pop("base64", "") or ""
+            try:
+                raw = base64.b64decode(b64, validate=True)
+            except (binascii.Error, ValueError) as e:
+                del b64
+                return (
+                    False,
+                    (f"canvas base64 解码失败: {e}；blob URL 可能已失效，请重新运行 download。"),
+                    {
+                        "ok": False,
+                        "conversation_id": conversation_id,
+                        "download_method": "cdp-proxy-blob-canvas",
+                        "blob_url": blob_url,
+                        "warnings": warnings,
+                        "elapsed_seconds": round(time.time() - started, 1),
+                    },
+                )
+            del b64
+
+            if not raw:
+                return (
+                    False,
+                    "提取到的图片字节为空；请重新运行 download。",
+                    {
+                        "ok": False,
+                        "conversation_id": conversation_id,
+                        "download_method": "cdp-proxy-blob-canvas",
+                        "warnings": warnings,
+                    },
+                )
+
+            info = _image_info_bytes(raw)
+            if info["format"] not in ("png", "jpeg"):
+                return (
+                    False,
+                    (
+                        f"提取结果魔数不是 PNG/JPEG（format={info['format']}, head={raw[:8].hex()}）；"
+                        "blob URL 可能已过期，请重新运行 download。"
+                    ),
+                    {
+                        "ok": False,
+                        "conversation_id": conversation_id,
+                        "download_method": "cdp-proxy-blob-canvas",
+                        "blob_url": blob_url,
+                        "warnings": warnings,
+                        "elapsed_seconds": round(time.time() - started, 1),
+                    },
+                )
+            if not info["width"] or not info["height"]:
+                return (
+                    False,
+                    "无法解析提取图片的宽高；请重新运行 download。",
+                    {
+                        "ok": False,
+                        "conversation_id": conversation_id,
+                        "download_method": "cdp-proxy-blob-canvas",
+                        "blob_url": blob_url,
+                        "warnings": warnings,
+                    },
+                )
+
+            download_method = "cdp-proxy-blob-canvas"
+            canvas_w = int(extract.get("width") or 0) or None
+            canvas_h = int(extract.get("height") or 0) or None
+
         if canvas_w and canvas_h and (canvas_w != info["width"] or canvas_h != info["height"]):
             warnings.append(
                 f"canvas 尺寸 {canvas_w}x{canvas_h} 与文件头解析尺寸 "
@@ -1402,7 +1678,7 @@ def _download_via_cdp(
             "conversation_id_normalized": conv_norm,
             "conversation_url": conv_url,
             "output": str(target_path.resolve()),
-            "download_method": "cdp-proxy-blob-canvas",
+            "download_method": download_method,
             "blob_url": blob_url,
             "format": info["format"],
             "bytes": len(raw),
@@ -1420,7 +1696,7 @@ def _download_via_cdp(
             "created_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         }
         sidecar.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
-        return True, "cdp-proxy-blob-canvas", meta
+        return True, download_method, meta
 
     except (RuntimeError, ValueError, OSError, json.JSONDecodeError) as e:
         return (
@@ -1429,15 +1705,17 @@ def _download_via_cdp(
             {
                 "ok": False,
                 "conversation_id": conversation_id,
-                "download_method": "cdp-proxy-blob-canvas",
+                "download_method": "cdp-proxy-blob-fetch",
                 "blob_url": blob_url,
                 "click_log": click_log,
+                "warnings": warnings,
                 "elapsed_seconds": round(time.time() - started, 1),
             },
         )
     finally:
-        _cdp_close(base, blob_tid)
-        _cdp_close(base, conv_tid)
+        _cdp_close(base, blob_tid, session=session)
+        _cdp_close(base, conv_tid, session=session)
+        session.close()
 
 
 def cmd_download(args: argparse.Namespace) -> int:

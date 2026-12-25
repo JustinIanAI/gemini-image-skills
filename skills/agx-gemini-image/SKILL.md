@@ -7,7 +7,7 @@ description: 用内置模板库（22 个提示词模板）组织生图 prompt，
 
 - 唯一的 prompt 模板来源：仓库内置 `data/`（`data/style-library.json` 22 个模板、`data/cases.json` 546 个案例 prompt、`docs/templates.md` 模板原文，只读；原样整合自 awesome-gpt-image-2，见根目录 ATTRIBUTION.md）。
 - 唯一的执行引擎：本地 agx（Gemini 网页版 MCP，`~/.local/bin/agx`）。
-- 唯一的自动下载路径：本机 Chrome 会话 → cdp-proxy（`http://localhost:3456`）→ `<img>` 的 `blob:` URL → 新 tab canvas `toDataURL('image/png')` → Python 落盘。
+- 唯一的自动下载路径：本机 Chrome 会话 → cdp-proxy（`http://localhost:3456`，HTTP keep-alive 复用连接）→ 会话页内 `fetch(blobUrl)` + `FileReader.readAsDataURL` 直取原始字节（失败时自动回退至同页 `<canvas>` / 兜底新 tab `<canvas>`）→ Python 单次 JSON 解析并落盘。
 
 所有命令均在仓库根目录下运行，脚本为 `skills/agx-gemini-image/scripts/agximg.py`。
 
@@ -160,20 +160,21 @@ python3 skills/agx-gemini-image/scripts/agximg.py download \
 
 `download` 内部步骤（与实测跑通的路径一致）：
 
-1. 探测 cdp-proxy `http://localhost:3456`：`GET /health`（要求 `status=ok` 且 `connected=true`）；不可用则给出启动方式并失败退出。
+1. 探测 cdp-proxy `http://localhost:3456`：`GET /health`（要求 `status=ok` 且 `connected=true`）；不可用则给出启动方式并失败退出。整个下载流程复用同一条 HTTP keep-alive 连接（遇到空闲连接被对端关闭时自动重连一次）。
    ```bash
    node ~/.agents/skills/web-access/scripts/cdp-proxy.mjs --browser chrome   # 需要本机 Chrome 已登录 Gemini 且开启远程调试
    ```
 2. `POST /new` 打开 `https://gemini.google.com/app/<去掉 c_ 前缀的 conversationId>`，滚动触发懒加载；`<img>` 懒加载时 `src` 为空 / `naturalWidth=0`，此时用 `POST /clickAt?target=<tid>`（CDP 真实鼠标事件，**算用户手势**）点击 `button:has(img.image)`（包裹按钮 `button.image-button`）激活图片；`eval` 读 `img.image` 的 `src`（必须是 `blob:https://gemini.google.com/<uuid>`）与 `naturalWidth`（>0 才继续）。
-3. blob URL 是**会话级内存引用**：立刻 `POST /new` 开新 tab 打开该 blob URL，`eval` 用 canvas `drawImage` + `toDataURL('image/png')`，把 base64 回传 **Python 侧解码直接写文件**（不依赖 `~/Downloads` 中转，也不再触发浏览器下载事件）。
-4. 校验 PNG/JPEG 魔数、文件字节数、宽高（解析 PNG IHDR/JPEG SOF 头，兜底 `sips`）、`sha256`；写 `.meta.json`（`conversation_id`、`conversation_url`、`download_method: "cdp-proxy-blob-canvas"`、`blob_url`、`width/height`、`bytes`、`sha256`、`elapsed_seconds`、`click_log`）。最后关闭脚本自己创建的两个 tab（不关闭用户已有标签）。
+3. **主路径（同 tab 直取 blob）**：`blob:` URL 与会话页同源，脚本直接在当前会话 tab 内执行异步 `fetch(blobUrl)` + `FileReader.readAsDataURL` 返回原始 data URL 字符串（不经 `JSON.stringify`、不开第二个 tab、不分配 `<canvas>` RGBA 缓冲也不做 PNG 二次编码），Python 侧单次 `json.loads` 解析后直接 `base64.b64decode` 落盘（`download_method: "cdp-proxy-blob-fetch"`，`canvas_width`/`canvas_height` 为 `null`）。
+4. **自动 `<canvas>` 回退链**：若直接 `fetch(blobUrl)` 抛错、cdp-proxy 未等待 Promise（返回非字符串）、base64 损坏或格式不是 PNG/JPEG，则记录 warning 并自动在当前会话 tab 对已加载的 `img.image` 执行同页 `<canvas>` 提取（不经 `JSON.stringify`）；若同页 canvas 也失败，再自动回退至旧版新 tab `POST /new` + canvas 提取（`download_method: "cdp-proxy-blob-canvas"`，填充 `canvas_width`/`canvas_height`）。
+5. 校验 PNG/JPEG 魔数、文件字节数、宽高（解析 PNG IHDR/JPEG SOF 头，兜底 `sips`）、`sha256`；写 `.meta.json`（`conversation_id`、`conversation_url`、`download_method`、`blob_url`、`width/height`、`canvas_width/canvas_height`、`bytes`、`sha256`、`elapsed_seconds`、`click_log`、`warnings`）。最后仅关闭脚本自己创建的 tab（主路径仅 1 个会话 tab，兜底路径额外关闭 blob tab；不关闭用户已有标签）并关闭 HTTP keep-alive 连接。
 
 **关键踩坑（保留）**：
 
 1. **conversationId 去 `c_` 前缀**：agx 响应里的 conversationId 形如 `c_888c8dd054fe3d80`，拼 URL 必须是 `https://gemini.google.com/app/888c8dd054fe3d80`；带前缀会跳回首页。
 2. **懒加载 `src` 为空**：会话页初始 `<img class="image animate">` 的 `src` 常是空字符串、`naturalWidth=0`，CSS 选择器 `img[src*='googleusercontent.com/gg/']` 匹配不到；先滚动，再用 `clickAt` 点按钮（`button:has(img.image)` / `button.image-button`）。
 3. **`clickAt` 算手势**：CDP `Input.dispatchMouseEvent` 的真实鼠标点击能激活图片/触发 Lightbox；普通 JS `el.click()` 不算用户手势。
-4. **blob URL 会话级**：`blob:https://gemini.google.com/<uuid>` 只在原会话页存活期间有效，**必须在新 tab 打开后立刻 canvas 提取**；不能跨会话复用。若提取失败/`base64` 解码失败/魔数不对，脚本会明确提示重新运行 `download`（重新打开会话页拿新 blob URL），不要拿旧 blob 链接重试。
+4. **blob URL 会话级**：`blob:https://gemini.google.com/<uuid>` 只在原会话页存活期间有效，**必须在会话页内立刻 `fetch(blobUrl)`（或在回退时立刻 canvas 提取）**；不能跨会话复用。若提取失败/`base64` 解码失败/魔数不对，脚本会明确提示重新运行 `download`（重新打开会话页拿新 blob URL），不要拿旧 blob 链接重试。
 5. **`servingUrl` 直链 403 且注入 Cookie 的新会话不渲染**：`lh3.googleusercontent.com/gg-dl/...` 没有页面内部签名请求就 403；注入 agx Cookie 的 headless 浏览器会话里 `<img>` 常 `naturalWidth=0`。只有用户真实 Chrome 登录态渲染得了 → 所以必须走 cdp-proxy。
 6. **cdp-proxy 的 `/eval`、`/clickAt` POST body 是原始 JS/CSS 选择器文本，不要 URL-encode**：`curl --data-urlencode` 会把空格变 `+`、括号变 `%28`，导致 JS 解析错误（如 `typeof+document.body` 返回 `number`、`1+1` 报 `Uncaught`）；Python 侧直接发送原始 UTF-8 body。
 7. **手动/截图兜底**（仅当自动路径不可用时）：在真实 Chrome 里右键图片 → Download image；或 Playwright 对已加载 `<img>`（`complete && naturalWidth>0`）截图（非原始文件，且未渲染完成时截出来是空白占位图）。

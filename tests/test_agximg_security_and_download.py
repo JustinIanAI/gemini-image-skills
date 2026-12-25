@@ -342,6 +342,193 @@ class TestAgximgSecurityAndDownload(unittest.TestCase):
             ):
                 self.assertIn(key, meta)
 
+    def test_cmd_generate_reuses_dmeta_without_rereading_disk(self) -> None:
+        fake_agx = types.ModuleType("agx_cli")
+
+        def _fake_stream(prompt: str, state: Any, cookie: Any, **kwargs: Any) -> dict[str, Any]:
+            on_frame = kwargs["on_frame"]
+            on_frame(
+                {},
+                {
+                    "conversationId": "c_reuse123456",
+                    "servingUrl": "https://lh3.googleusercontent.com/gg-dl/test_reuse",
+                },
+            )
+            return {"text": "done", "modelAttributionName": "hydrogen"}
+
+        fake_agx.load_state = lambda: {}  # type: ignore[attr-defined]
+        fake_agx.load_cookie = lambda: "SID=fake"  # type: ignore[attr-defined]
+        fake_agx.stream_gemini_turn = _fake_stream  # type: ignore[attr-defined]
+
+        expected_sha = "a" * 64
+        dmeta = {
+            "ok": True,
+            "format": "png",
+            "width": 1024,
+            "height": 768,
+            "bytes": 2_097_152,
+            "sha256": expected_sha,
+            "warnings": [],
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            target = out_dir / "reuse-test.png"
+            target.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+            args = argparse.Namespace(
+                repo=str(REPO_ROOT / "data"),
+                template="infographic-engine",
+                subtemplate=None,
+                prompt="test infographic diagram",
+                prompt_file=None,
+                intent=None,
+                aspect="9:16",
+                dry_run=False,
+                name="reuse-test.png",
+                out=str(out_dir),
+                model="hydrogen",
+                effort="low",
+                transport="http",
+                feature_mode="remy",
+                timeout=30,
+            )
+            stdout_buf = io.StringIO()
+            stderr_buf = io.StringIO()
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.dict(sys.modules, {"agx_cli": fake_agx}))
+                stack.enter_context(
+                    mock.patch.object(
+                        agximg,
+                        "_download_via_cdp",
+                        return_value=(True, "cdp-proxy-blob-canvas", dmeta),
+                    )
+                )
+                image_info_mock = stack.enter_context(
+                    mock.patch.object(
+                        agximg,
+                        "image_info",
+                        side_effect=AssertionError("image_info must not be called on dmeta hit"),
+                    )
+                )
+                sha_mock = stack.enter_context(
+                    mock.patch.object(
+                        agximg,
+                        "sha256_file",
+                        side_effect=AssertionError("sha256_file must not be called on dmeta hit"),
+                    )
+                )
+                stack.enter_context(
+                    mock.patch.object(
+                        Path,
+                        "read_bytes",
+                        side_effect=AssertionError("Path.read_bytes must not be called"),
+                    )
+                )
+                stack.enter_context(mock.patch("sys.stdout", stdout_buf))
+                stack.enter_context(mock.patch("sys.stderr", stderr_buf))
+                rc = agximg.cmd_generate(args)
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(image_info_mock.call_count, 0)
+            self.assertEqual(sha_mock.call_count, 0)
+
+            meta = json.loads((out_dir / "reuse-test.png.meta.json").read_text(encoding="utf-8"))
+            self.assertTrue(meta["ok"])
+            self.assertEqual(
+                meta["image"],
+                {"format": "png", "width": 1024, "height": 768, "bytes": 2_097_152},
+            )
+            self.assertEqual(meta["sha256"], expected_sha)
+
+    def test_cmd_generate_fallback_uses_bounded_reads_and_streaming_sha256(self) -> None:
+        import hashlib
+        import struct
+
+        fake_agx = types.ModuleType("agx_cli")
+
+        def _fake_stream(prompt: str, state: Any, cookie: Any, **kwargs: Any) -> dict[str, Any]:
+            on_frame = kwargs["on_frame"]
+            on_frame(
+                {},
+                {
+                    "conversationId": "c_fallback123",
+                    "servingUrl": "https://lh3.googleusercontent.com/gg-dl/test_fallback",
+                },
+            )
+            return {"text": "done", "modelAttributionName": "hydrogen"}
+
+        fake_agx.load_state = lambda: {}  # type: ignore[attr-defined]
+        fake_agx.load_cookie = lambda: "SID=fake"  # type: ignore[attr-defined]
+        fake_agx.stream_gemini_turn = _fake_stream  # type: ignore[attr-defined]
+
+        ihdr = struct.pack(">IIBBBBB", 320, 240, 8, 2, 0, 0, 0)
+        png_bytes = (
+            b"\x89PNG\r\n\x1a\n"
+            + struct.pack(">I", 13)
+            + b"IHDR"
+            + ihdr
+            + b"\x00\x00\x00\x00"
+            + (b"\xab" * (300 * 1024))
+        )
+        expected_sha = hashlib.sha256(png_bytes).hexdigest()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            target = out_dir / "fallback-test.png"
+            target.write_bytes(png_bytes)
+
+            args = argparse.Namespace(
+                repo=str(REPO_ROOT / "data"),
+                template="infographic-engine",
+                subtemplate=None,
+                prompt="test infographic diagram",
+                prompt_file=None,
+                intent=None,
+                aspect="9:16",
+                dry_run=False,
+                name="fallback-test.png",
+                out=str(out_dir),
+                model="hydrogen",
+                effort="low",
+                transport="http",
+                feature_mode="remy",
+                timeout=30,
+            )
+            stdout_buf = io.StringIO()
+            stderr_buf = io.StringIO()
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.dict(sys.modules, {"agx_cli": fake_agx}))
+                # Simulate a download response lacking image metadata and sha256.
+                stack.enter_context(
+                    mock.patch.object(
+                        agximg,
+                        "_download_via_cdp",
+                        return_value=(True, "cdp-proxy-blob-canvas", {"ok": True}),
+                    )
+                )
+                stack.enter_context(
+                    mock.patch.object(
+                        Path,
+                        "read_bytes",
+                        side_effect=AssertionError("Path.read_bytes must not be called"),
+                    )
+                )
+                stack.enter_context(mock.patch("sys.stdout", stdout_buf))
+                stack.enter_context(mock.patch("sys.stderr", stderr_buf))
+                rc = agximg.cmd_generate(args)
+
+            self.assertEqual(rc, 0)
+            meta = json.loads((out_dir / "fallback-test.png.meta.json").read_text(encoding="utf-8"))
+            self.assertTrue(meta["ok"])
+            self.assertEqual(
+                meta["image"],
+                {"format": "png", "width": 320, "height": 240, "bytes": len(png_bytes)},
+            )
+            self.assertEqual(meta["sha256"], expected_sha)
+
 
 if __name__ == "__main__":
     unittest.main()

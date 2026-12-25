@@ -10,7 +10,6 @@ Antigravity CLI (`agy`).
 from __future__ import annotations
 
 import argparse
-import hashlib
 import importlib
 import json
 import re
@@ -42,11 +41,13 @@ _as_list = _catalog._as_list
 _join_zh = _catalog._join_zh
 resolve_template_and_subtemplate = _catalog.resolve_template_and_subtemplate
 image_info = _image_info_mod.image_info
+sha256_file = _image_info_mod.sha256_file
 resolve_safe_output_path = _paths.resolve_safe_output_path
 ensure_safe_sidecar_path = _paths.ensure_safe_sidecar_path
 
 DEFAULT_MODEL = "Gemini 4 Hydrogen (Low)"
 _image_info = image_info
+_sha256_file = sha256_file
 
 
 def cmd_list(args: argparse.Namespace) -> int:
@@ -235,7 +236,7 @@ def cmd_generate(args: argparse.Namespace) -> int:
         "created_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
     }
     if target.is_file():
-        meta["sha256"] = hashlib.sha256(target.read_bytes()).hexdigest()
+        meta["sha256"] = sha256_file(target)
     sidecar = ensure_safe_sidecar_path(out_dir, target)
     sidecar.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
     print(json.dumps(meta, ensure_ascii=False, indent=2))

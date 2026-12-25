@@ -16,11 +16,11 @@ python3 scripts/validate_repo.py
 # 2. Standard-library unit test suite (matches .github/workflows/ci.yml)
 python3 -m unittest discover -s tests -v
 
-# 3. Strict Ruff lint & format checks (configured in pyproject.toml)
+# 3. Strict Ruff lint & format checks (configured in pyproject.toml; matches .github/workflows/ci.yml)
 ruff check skills/ scripts/ tests/
 ruff format --check skills/ scripts/ tests/
 
-# 4. Static type checking (configured in pyproject.toml)
+# 4. Static type checking (configured in pyproject.toml; matches .github/workflows/ci.yml)
 mypy skills/ scripts/
 ```
 

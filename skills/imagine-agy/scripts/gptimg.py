@@ -36,6 +36,9 @@ else:
 SKILL_DIR = Path(__file__).resolve().parents[1]
 DEFAULT_REPO = _catalog.DEFAULT_REPO
 repo_root = _catalog.repo_root
+load_templates = _catalog.load_templates
+load_example_cases = _catalog.load_example_cases
+load_cases = _catalog.load_cases
 load_library = _catalog.load_library
 parse_template_doc = _catalog.parse_template_doc
 _as_list = _catalog._as_list
@@ -51,7 +54,7 @@ _image_info = image_info
 
 def cmd_list(args: argparse.Namespace) -> int:
     repo = repo_root(args)
-    lib, _ = load_library(repo)
+    lib = load_templates(repo)
     for t in lib["templates"]:
         title = t["title"].get("zh") or t["title"].get("en")
         print(
@@ -81,7 +84,8 @@ def _match_template(t: dict[str, Any], tokens: list[str]) -> bool:
 
 def cmd_search(args: argparse.Namespace) -> int:
     repo = repo_root(args)
-    lib, cases = load_library(repo)
+    lib = load_templates(repo)
+    cases = load_cases(repo)
     tokens = [x.lower() for x in re.split(r"\s+", args.query.strip()) if x]
     print("== Templates ==")
     for t in lib["templates"]:
@@ -113,7 +117,7 @@ def cmd_search(args: argparse.Namespace) -> int:
 
 def cmd_show(args: argparse.Namespace) -> int:
     repo = repo_root(args)
-    lib, cases = load_library(repo)
+    lib = load_templates(repo)
     tmap = {t["id"]: t for t in lib["templates"]}
     t = tmap.get(args.template_id)
     if not t:
@@ -136,9 +140,10 @@ def cmd_show(args: argparse.Namespace) -> int:
     print(f"\n## 模板原文 (docs/templates.md#{t['anchor']} - {sec['heading'] if sec else 'N/A'})")
     for idx, b in enumerate((sec or {}).get("blocks", []), 1):
         print(f"\n### 子模板 {idx}: {b['title']} ({b['lang']})\n```{b['lang']}\n{b['text']}\n```")
-    cindex = {c["id"]: c for c in cases}
+    example_ids = (t.get("exampleCases") or [])[: max(0, args.case_limit)]
+    cindex = {c["id"]: c for c in load_example_cases(repo)} if example_ids else {}
     print("\n## 示例案例")
-    for cid in t.get("exampleCases", [])[: args.case_limit]:
+    for cid in example_ids:
         c = cindex.get(cid)
         if not c:
             continue

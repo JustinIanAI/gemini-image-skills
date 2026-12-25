@@ -3,7 +3,7 @@
 
 Checks:
 1. py_compile across all Python files under skills/ (including skills/_shared/) and scripts/.
-2. JSON syntax for data/style-library.json, data/cases.json,
+2. JSON syntax for data/style-library.json, data/cases.json, data/example-cases.json,
    skills/agx-gemini-image/aspect_defaults.json, and .claude-plugin/marketplace.json.
 3. Cross-file catalog integrity across the 22 templates, aspect_defaults.json,
    docs/templates.md anchors, and .claude-plugin/marketplace.json skill paths.
@@ -30,6 +30,7 @@ else:
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SKILLS_DIR = REPO_ROOT / "skills"
+build_example_cases_data = _catalog.build_example_cases_data
 parse_template_doc = _catalog.parse_template_doc
 
 
@@ -62,6 +63,7 @@ def _check_json_and_catalog() -> list[str]:
     errors: list[str] = []
     style_lib = _load_json("data/style-library.json", errors)
     cases_data = _load_json("data/cases.json", errors)
+    example_cases_data = _load_json("data/example-cases.json", errors)
     aspect_defaults = _load_json("skills/agx-gemini-image/aspect_defaults.json", errors)
     marketplace = _load_json(".claude-plugin/marketplace.json", errors)
 
@@ -77,6 +79,13 @@ def _check_json_and_catalog() -> list[str]:
     cases = cases_data.get("cases") if isinstance(cases_data, dict) else None
     if not isinstance(cases, list) or not cases:
         errors.append("Expected non-empty 'cases' list in data/cases.json")
+
+    expected_example_cases = build_example_cases_data(REPO_ROOT / "data")
+    if example_cases_data != expected_example_cases:
+        errors.append(
+            "data/example-cases.json does not match style-library.json and cases.json; "
+            "run python3 scripts/build_example_cases.py"
+        )
 
     supported_codes = set(aspect_defaults.get("supported_codes") or []) - {"auto"}
     template_defaults = aspect_defaults.get("template_defaults") or {}

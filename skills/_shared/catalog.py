@@ -7,12 +7,17 @@ import json
 import os
 import re
 import sys
+from collections.abc import Collection
 from pathlib import Path
 from typing import Any
 
 # Vendored template data lives in ./data (originally from awesome-gpt-image-2;
 # see ATTRIBUTION.md). Overridable with --repo or AWESOME_GPT_IMAGE2_DIR.
 DEFAULT_REPO = Path(__file__).resolve().parents[2] / "data"
+
+_ANCHOR_RE = re.compile(r'<a name="([^"]+)"')
+_LABEL_RE = re.compile(r"^\*\*(.+?)\*\*\s*$")
+_FENCE_RE = re.compile(r"^```(\w*)\s*$")
 
 
 def repo_root(args: argparse.Namespace) -> Path:
@@ -32,12 +37,18 @@ def load_library(repo: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     return lib, list(cases_data.get("cases") or [])
 
 
-def parse_template_doc(repo: Path) -> dict[str, dict[str, Any]]:
+def parse_template_doc(
+    repo: Path, anchors: Collection[str] | None = None
+) -> dict[str, dict[str, Any]]:
     """Parse docs/templates.md into {anchor: {heading, blocks: [{title, lang, text}]}}.
 
+    When ``anchors`` is provided, only sections whose anchor is in ``anchors`` are parsed.
     Upstream has at least one unclosed fenced block (tpl-poster: 签名练习拆解图模板);
     recover by treating a new `**label**` + fence right after it as an implicit close.
     """
+    anchor_filter: set[str] | None = set(anchors) if anchors is not None else None
+    if anchor_filter is not None and not anchor_filter:
+        return {}
     path = repo.parent / "docs" / "templates.md"
     if not path.is_file():
         return {}
@@ -46,31 +57,31 @@ def parse_template_doc(repo: Path) -> dict[str, dict[str, Any]]:
     cur_anchor: str | None = None
     cur_heading = ""
     last_label = ""
-    anchor_re = re.compile(r'<a name="([^"]+)"')
-    label_re = re.compile(r"^\*\*(.+?)\*\*\s*$")
-    fence_re = re.compile(r"^```(\w*)\s*$")
     n = len(lines)
     i = 0
     while i < n:
         line = lines[i]
-        m = anchor_re.search(line)
+        m = _ANCHOR_RE.search(line)
         if m:
             a = m.group(1)
-            if a.startswith("tpl-"):
+            if a.startswith("tpl-") and (anchor_filter is None or a in anchor_filter):
                 cur_anchor = a
                 cur_heading = ""
                 last_label = ""
                 sections.setdefault(cur_anchor, {"anchor": cur_anchor, "heading": "", "blocks": []})
             else:
                 cur_anchor = None
-        if cur_anchor and line.startswith("### "):
+        if cur_anchor is None:
+            i += 1
+            continue
+        if line.startswith("### "):
             cur_heading = line[4:].strip()
             sections[cur_anchor]["heading"] = cur_heading
-        bm = label_re.match(line)
-        if cur_anchor and bm:
+        bm = _LABEL_RE.match(line)
+        if bm:
             last_label = bm.group(1).strip()
-        fm = fence_re.match(line)
-        if cur_anchor and fm:
+        fm = _FENCE_RE.match(line)
+        if fm:
             lang = fm.group(1) or "text"
             body: list[str] = []
             j = i + 1
@@ -79,11 +90,11 @@ def parse_template_doc(repo: Path) -> dict[str, dict[str, Any]]:
                 if lines[j].startswith("```"):
                     closed = True
                     break
-                if label_re.match(lines[j]):
+                if _LABEL_RE.match(lines[j]):
                     k = j + 1
                     while k < n and not lines[k].strip():
                         k += 1
-                    if k < n and fence_re.match(lines[k]):
+                    if k < n and _FENCE_RE.match(lines[k]):
                         break  # implicit close before next labelled template
                 body.append(lines[j])
                 j += 1

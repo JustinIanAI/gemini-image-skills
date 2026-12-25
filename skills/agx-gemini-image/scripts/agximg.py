@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import base64
 import binascii
+import contextlib
 import hashlib
 import importlib
 import ipaddress
@@ -35,6 +36,7 @@ import os
 import pathlib
 import re
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -482,20 +484,25 @@ ZH_CONCEPT_EXPANSIONS: list[tuple[str, str]] = [
 ]
 
 
+_EN_TOKEN_RE = re.compile(r"[a-z][a-z0-9]+")
+_ZH_RUN_RE = re.compile(r"[一-鿿]+")
+_LEADING_GEN_RE = re.compile(r"^生成")
+
+
 def _tokenize(text: str) -> set[str]:
     """Tokenize zh/en text without external deps: EN words (+simple plural) + zh 2/3-grams."""
     tokens: set[str] = set()
     if not text:
         return tokens
     low = text.lower()
-    for m in re.finditer(r"[a-z][a-z0-9]+", low):
+    for m in _EN_TOKEN_RE.finditer(low):
         w = m.group(0)
         if w in EN_STOP or len(w) < 2:
             continue
         tokens.add(w)
         if len(w) > 3 and w.endswith("s"):
             tokens.add(w[:-1])
-    for run in re.findall(r"[一-鿿]+", text):
+    for run in _ZH_RUN_RE.findall(text):
         if len(run) == 1:
             tokens.add(run)
             continue
@@ -506,18 +513,28 @@ def _tokenize(text: str) -> set[str]:
     return tokens
 
 
+_ZH_CONCEPT_EXPANSIONS_COMPILED: list[tuple[re.Pattern[str], tuple[str, ...]]] = [
+    (re.compile(pat, re.IGNORECASE), tuple(sorted(_tokenize(extra))))
+    for pat, extra in ZH_CONCEPT_EXPANSIONS
+]
+
+_EN_SYNONYM_TOKENS: dict[str, tuple[str, ...]] = {
+    key: tuple(sorted({st for syn in syns for st in _tokenize(syn)}))
+    for key, syns in EN_SYNONYMS.items()
+}
+
+
 def _query_token_weights(query: str) -> dict[str, float]:
     weights: dict[str, float] = {tok: 1.0 for tok in _tokenize(query)}
     low = query.lower()
-    for pat, extra in ZH_CONCEPT_EXPANSIONS:
-        if re.search(pat, low, re.IGNORECASE):
-            for tok in _tokenize(extra):
+    for pat, extra_tokens in _ZH_CONCEPT_EXPANSIONS_COMPILED:
+        if pat.search(low):
+            for tok in extra_tokens:
                 weights.setdefault(tok, 0.5)
     for tok in list(weights.keys()):
-        if weights[tok] >= 1.0 and tok in EN_SYNONYMS:
-            for syn in EN_SYNONYMS[tok]:
-                for st in _tokenize(syn):
-                    weights.setdefault(st, 0.5)
+        if weights[tok] >= 1.0 and tok in _EN_SYNONYM_TOKENS:
+            for st in _EN_SYNONYM_TOKENS[tok]:
+                weights.setdefault(st, 0.5)
     return weights
 
 
@@ -538,12 +555,12 @@ def _build_template_profiles(
             if toks:
                 target_fields.append({"label": label, "weight": weight, "tokens": toks})
 
-        add("标题", 6.0, [t.get("title"), t.get("title")])
+        add("标题", 6.0, t.get("title"))
         add("ID", 4.5, t.get("id", "").replace("-", " ").replace("_", " "))
         add("标签", 4.0, t.get("tags") or [])
         add("分类", 2.5, t.get("category") or "")
-        add("描述", 3.0, [t.get("description"), t.get("description")])
-        add("适用场景", 3.0, [t.get("useWhen"), t.get("useWhen")])
+        add("描述", 3.0, t.get("description"))
+        add("适用场景", 3.0, t.get("useWhen"))
         add("风格/场景", 1.8, _as_list(t.get("styles")) + _as_list(t.get("scenes")))
         add("指导", 1.0, t.get("guidance") or [])
         add("避坑", 0.7, t.get("pitfalls") or [])
@@ -569,6 +586,178 @@ def _compute_idf(profiles: list[dict[str, Any]]) -> dict[str, float]:
     return {tok: 1.0 + math.log((n + 1) / (count + 1)) for tok, count in df.items()}
 
 
+# ---------------------------------------------------------------------------
+# Disk index cache (versioned JSON in user cache dir; silent fallback on error)
+# ---------------------------------------------------------------------------
+
+INDEX_CACHE_VERSION = 1
+
+
+def _cache_disabled() -> bool:
+    return os.environ.get("AGXIMG_NO_CACHE", "").strip().lower() in ("1", "true", "yes")
+
+
+def _index_cache_dir() -> pathlib.Path:
+    xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
+    base = pathlib.Path(xdg).expanduser() if xdg else (pathlib.Path.home() / ".cache")
+    return base / "agx-gemini-image"
+
+
+def _index_cache_path(repo: pathlib.Path) -> pathlib.Path:
+    resolved = str(repo.resolve())
+    digest = hashlib.sha256(resolved.encode("utf-8")).hexdigest()
+    return _index_cache_dir() / f"index-{digest}.json"
+
+
+def _catalog_file_stats(repo: pathlib.Path) -> dict[str, dict[str, int]] | None:
+    try:
+        style_st = (repo / "style-library.json").stat()
+        cases_st = (repo / "cases.json").stat()
+    except OSError:
+        return None
+    return {
+        "style-library.json": {
+            "st_mtime_ns": style_st.st_mtime_ns,
+            "st_size": style_st.st_size,
+        },
+        "cases.json": {
+            "st_mtime_ns": cases_st.st_mtime_ns,
+            "st_size": cases_st.st_size,
+        },
+    }
+
+
+def _load_cached_index(
+    repo: pathlib.Path, stats: dict[str, dict[str, int]]
+) -> tuple[list[dict[str, Any]], dict[str, float]] | None:
+    cache_path = _index_cache_path(repo)
+    try:
+        payload = json.loads(cache_path.read_bytes())
+    except (OSError, json.JSONDecodeError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    if payload.get("cache_version") != INDEX_CACHE_VERSION:
+        return None
+    if payload.get("repo") != str(repo.resolve()):
+        return None
+    if payload.get("files") != stats:
+        return None
+    raw_profiles = payload.get("profiles")
+    raw_idf = payload.get("idf")
+    if not isinstance(raw_profiles, list) or not isinstance(raw_idf, dict):
+        return None
+
+    for item in raw_profiles:
+        if not isinstance(item, dict):
+            return None
+        order = item.get("order")
+        tmpl = item.get("template")
+        raw_fields = item.get("fields")
+        if (
+            not isinstance(order, int)
+            or not isinstance(tmpl, dict)
+            or not isinstance(tmpl.get("id"), str)
+            or not isinstance(tmpl.get("anchor"), str)
+            or not isinstance(raw_fields, list)
+        ):
+            return None
+        for f in raw_fields:
+            if not isinstance(f, dict):
+                return None
+            label = f.get("label")
+            weight = f.get("weight")
+            toks = f.get("tokens")
+            if (
+                not isinstance(label, str)
+                or not isinstance(weight, (int, float))
+                or not isinstance(toks, list)
+            ):
+                return None
+            f["tokens"] = set(toks)
+
+    return raw_profiles, raw_idf
+
+
+def _save_cached_index(
+    repo: pathlib.Path,
+    stats: dict[str, dict[str, int]],
+    profiles: list[dict[str, Any]],
+    idf: dict[str, float],
+) -> None:
+    cache_path = _index_cache_path(repo)
+    cache_dir = cache_path.parent
+    serialized_profiles: list[dict[str, Any]] = []
+    for p in profiles:
+        t = p["template"]
+        serialized_profiles.append(
+            {
+                "order": p["order"],
+                "template": {
+                    "id": t["id"],
+                    "anchor": t.get("anchor") or "",
+                    "title": t.get("title"),
+                    "category": t.get("category") or "",
+                    "description": t.get("description"),
+                },
+                "fields": [
+                    {
+                        "label": f["label"],
+                        "weight": f["weight"],
+                        "tokens": sorted(f["tokens"]),
+                    }
+                    for f in p["fields"]
+                ],
+            }
+        )
+    payload = {
+        "cache_version": INDEX_CACHE_VERSION,
+        "repo": str(repo.resolve()),
+        "files": stats,
+        "profiles": serialized_profiles,
+        "idf": idf,
+    }
+    tmp_name: str | None = None
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(cache_dir),
+            prefix=f".{cache_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fp:
+            tmp_name = fp.name
+            json.dump(payload, fp, ensure_ascii=False, separators=(",", ":"))
+        os.replace(tmp_name, cache_path)
+    except (OSError, TypeError, ValueError):
+        if tmp_name is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_name)
+        return
+
+
+def _load_or_build_index(
+    repo: pathlib.Path,
+) -> tuple[list[dict[str, Any]], dict[str, float]]:
+    use_cache = not _cache_disabled()
+    stats = _catalog_file_stats(repo) if use_cache else None
+    if use_cache and stats is not None:
+        cached = _load_cached_index(repo, stats)
+        if cached is not None:
+            return cached
+    lib, cases = load_library(repo)
+    cases_by_id: dict[int, dict[str, Any]] = {
+        cid: c for c in cases if isinstance(cid := c.get("id"), int)
+    }
+    profiles = _build_template_profiles(lib, cases_by_id)
+    idf = _compute_idf(profiles)
+    if use_cache and stats is not None:
+        _save_cached_index(repo, stats, profiles, idf)
+    return profiles, idf
+
+
 # Scoring threshold: raw weighted score above this counts as a meaningful signal.
 MIN_SCORE = 4.0
 # top1 counts as clearly leading when its score is at least this multiple of top2.
@@ -578,15 +767,8 @@ CROSS_CATEGORY_SHARE = 0.6
 
 
 def _score_candidates(query: str, repo: pathlib.Path, top: int) -> dict[str, Any]:
-    lib, cases = load_library(repo)
-    cases_by_id: dict[int, dict[str, Any]] = {
-        cid: c for c in cases if isinstance(cid := c.get("id"), int)
-    }
-    profiles = _build_template_profiles(lib, cases_by_id)
-    idf = _compute_idf(profiles)
+    profiles, idf = _load_or_build_index(repo)
     qweights = _query_token_weights(query)
-    docs = parse_template_doc(repo)
-    defaults = load_aspect_defaults()
 
     scored: list[dict[str, Any]] = []
     for p in profiles:
@@ -619,12 +801,10 @@ def _score_candidates(query: str, repo: pathlib.Path, top: int) -> dict[str, Any
             r["field"].startswith("案例") and "prompt" in r["field"] for r in reasons
         ):
             continue
-        blocks = (docs.get(t["anchor"]) or {}).get("blocks", [])
-        sub_idx, sub_title = pick_recommended_subtemplate(blocks)
-        aspect = template_default_aspect(t["id"], defaults)
         scored.append(
             {
                 "order": p["order"],
+                "anchor": t.get("anchor") or "",
                 "id": t["id"],
                 "title": t.get("title") or {},
                 "title_zh": _localized(t.get("title"), "zh") or t["id"],
@@ -633,24 +813,32 @@ def _score_candidates(query: str, repo: pathlib.Path, top: int) -> dict[str, Any
                 "description_zh": _localized(t.get("description"), "zh"),
                 "score": round(score, 3),
                 "reasons": reasons,
-                "recommended_subtemplate": sub_title,
-                "recommended_subtemplate_index": sub_idx,
-                "default_aspect": {
-                    "code": aspect["code"],
-                    "phrase": aspect["phrase"],
-                    "source": aspect["source"],
-                    "template_default": aspect["template_default"],
-                    "global_default": aspect["global_default"],
-                },
             }
         )
 
     scored.sort(key=lambda c: (-c["score"], c["order"]))
     top_n = max(1, min(int(top), len(profiles)))
     candidates = scored[:top_n]
-    for rank, c in enumerate(candidates, start=1):
-        c.pop("order", None)
-        c["rank"] = rank
+    if candidates:
+        needed_anchors = {c["anchor"] for c in candidates if c.get("anchor")}
+        docs = parse_template_doc(repo, anchors=needed_anchors)
+        defaults = load_aspect_defaults()
+        for rank, c in enumerate(candidates, start=1):
+            c.pop("order", None)
+            anchor = c.pop("anchor", "")
+            blocks = (docs.get(anchor) or {}).get("blocks", [])
+            sub_idx, sub_title = pick_recommended_subtemplate(blocks)
+            aspect = template_default_aspect(c["id"], defaults)
+            c["recommended_subtemplate"] = sub_title
+            c["recommended_subtemplate_index"] = sub_idx
+            c["default_aspect"] = {
+                "code": aspect["code"],
+                "phrase": aspect["phrase"],
+                "source": aspect["source"],
+                "template_default": aspect["template_default"],
+                "global_default": aspect["global_default"],
+            }
+            c["rank"] = rank
 
     s1 = candidates[0]["score"] if candidates else 0.0
     s2 = candidates[1]["score"] if len(candidates) > 1 else 0.0
@@ -671,7 +859,7 @@ def _score_candidates(query: str, repo: pathlib.Path, top: int) -> dict[str, Any
 
     directions: list[dict[str, Any]] = []
     for c in candidates[:3]:
-        desc = re.sub(r"^生成", "", c["description_zh"]).strip().rstrip("。；;")
+        desc = _LEADING_GEN_RE.sub("", c["description_zh"]).strip().rstrip("。；;")
         directions.append(
             {
                 "template_id": c["id"],

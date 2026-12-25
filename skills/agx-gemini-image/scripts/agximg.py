@@ -56,6 +56,9 @@ else:
 SKILL_DIR = pathlib.Path(__file__).resolve().parents[1]
 DEFAULT_REPO = _catalog.DEFAULT_REPO
 repo_root = _catalog.repo_root
+load_templates = _catalog.load_templates
+load_example_cases = _catalog.load_example_cases
+load_cases = _catalog.load_cases
 load_library = _catalog.load_library
 parse_template_doc = _catalog.parse_template_doc
 _as_list = _catalog._as_list
@@ -578,7 +581,8 @@ CROSS_CATEGORY_SHARE = 0.6
 
 
 def _score_candidates(query: str, repo: pathlib.Path, top: int) -> dict[str, Any]:
-    lib, cases = load_library(repo)
+    lib = load_templates(repo)
+    cases = load_example_cases(repo)
     cases_by_id: dict[int, dict[str, Any]] = {
         cid: c for c in cases if isinstance(cid := c.get("id"), int)
     }
@@ -781,7 +785,7 @@ def cmd_search(args: argparse.Namespace) -> int:
 
 def cmd_show(args: argparse.Namespace) -> int:
     repo = repo_root(args)
-    lib, cases = load_library(repo)
+    lib = load_templates(repo)
     tmap = {t["id"]: t for t in lib["templates"]}
     if args.template not in tmap:
         sys.exit(f"未知模板 id: {args.template!r}；用 `list` 查看 22 个模板")
@@ -800,9 +804,10 @@ def cmd_show(args: argparse.Namespace) -> int:
                 f"可用: {[b['title'] for b in blocks]}"
             )
     selected_block = blocks[sub_idx - 1] if sub_idx and sub_idx <= len(blocks) else None
-    cases_by_id = {c.get("id"): c for c in cases}
+    example_ids = (t.get("exampleCases") or [])[: max(0, args.case_limit)]
+    cases_by_id = {c.get("id"): c for c in load_example_cases(repo)} if example_ids else {}
     case_rows = []
-    for cid in (t.get("exampleCases") or [])[: max(0, args.case_limit)]:
+    for cid in example_ids:
         c = cases_by_id.get(cid)
         if c:
             case_rows.append(
@@ -1743,7 +1748,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def cmd_list(args: argparse.Namespace) -> int:
     repo = repo_root(args)
-    lib, _ = load_library(repo)
+    lib = load_templates(repo)
     defaults = load_aspect_defaults()
     for t in lib["templates"]:
         title = _localized(t.get("title"), "zh") or _localized(t.get("title"), "en")
